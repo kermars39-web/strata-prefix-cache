@@ -1,0 +1,1438 @@
+diff --git a/engine/src/split/CMakeLists.txt b/engine/src/split/CMakeLists.txt
+index d3a4587..84df382 100644
+--- a/engine/src/split/CMakeLists.txt
++++ b/engine/src/split/CMakeLists.txt
+@@ -13,9 +13,17 @@
+ #   STRATA_SPLIT_CARDS   card counts to build, e.g. "2;3" (default "2": 3 and 4 cards have not been run with the host exchange)
+ #   STRATA_SPLIT_ARCH    the one compute capability the kernels are built for (default: the first number in CMAKE_CUDA_ARCHITECTURES, else 86);
+ #                        the engine refuses a card of any other architecture
++if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
++  cmake_minimum_required(VERSION 3.24)
++  project(sfnx_split LANGUAGES CXX CUDA)
++  set(STRATA_ENABLE_CUDA ON)
++  set(STRATA_ENABLE_HIP OFF)
++  set(STRATA_BUILD_TESTS OFF)
++endif()
+ set(STRATA_SPLIT_CARDS "2" CACHE STRING "card counts strata-split is built for (2, 3, 4)")
+ set(STRATA_SPLIT_ARCH "" CACHE STRING "compute capability strata-split is built for (e.g. 86)")
+ set(STRATA_SPLIT_PF_JOB "64" CACHE STRING "rows of one expert per prompt-path job: 64 (default) or 128")
++option(STRATA_SPLIT_Q4_LITE "Build strata-split for Qwen4-35B-A3B (q4_lite) geometry" OFF)
+ 
+ set(_fnx_hip OFF)
+ if(STRATA_ENABLE_HIP AND NOT STRATA_ENABLE_CUDA AND NOT APPLE)
+@@ -107,7 +115,7 @@ endforeach()
+ set(_sp_df2 OFF)
+ if(TARGET strata_kernels AND TARGET strata_core)
+   add_library(strata_split_df2 STATIC ${CMAKE_SOURCE_DIR}/src/core/dflash2.cpp ${_sp}/src/df2_bridge.cpp)
+-  target_compile_definitions(strata_split_df2 PRIVATE STRATA_DF2_NO_BIND=1)
++  target_compile_definitions(strata_split_df2 PRIVATE STRATA_DF2_NO_BIND=1 $<$<BOOL:${STRATA_SPLIT_Q4_LITE}>:FNX_Q4_LITE=1>)
+   target_include_directories(strata_split_df2 PRIVATE ${_sp}/src)
+   target_link_libraries(strata_split_df2 PUBLIC strata_kernels strata_core $<TARGET_NAME_IF_EXISTS:strata_kernels_cpu> ${_strata_gpu_runtime_target})
+   set(_sp_df2 ON)
+@@ -117,12 +125,18 @@ foreach(_n ${STRATA_SPLIT_CARDS})
+   if(NOT _n MATCHES "^[234]$")
+     message(FATAL_ERROR "STRATA_SPLIT_CARDS: 2, 3 or 4, not ${_n}")
+   endif()
+-  set(_t strata-split-${_n})
++  if(STRATA_SPLIT_Q4_LITE)
++    set(_t sfnx-q4-c${_n})
++    set(_q4_def 1)
++  else()
++    set(_t strata-split-${_n})
++    set(_q4_def 0)
++  endif()
+   add_executable(${_t} ${_sp_engine} ${_sp_kparts})
+   if(_fnx_hip)
+     # HIP: src/hip first (cuda.h, mma.h stand-ins), the force-included fnx_hip.h after the tree's cuda_runtime.h shim
+     target_include_directories(${_t} PRIVATE ${_sp}/src/hip ${_sp}/src ${_sp}/tools ${_sp_quant})
+-    target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_HOSTRING=1 FNX_HIP=1
++    target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_Q4_LITE=${_q4_def} FNX_HOSTRING=1 FNX_HIP=1
+                                FNX_DIR="${_sp}")
+     target_compile_options(${_t} PRIVATE "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-include ${_sp}/src/hip/fnx_hip.h>")
+     target_link_libraries(${_t} PRIVATE strata_hip_runtime ${STRATA_HIP_BLAS_TARGETS})
+@@ -136,7 +150,7 @@ foreach(_n ${STRATA_SPLIT_CARDS})
+     continue()
+   endif()
+   target_include_directories(${_t} PRIVATE ${_sp}/src ${_sp}/tools ${_sp_quant})
+-  target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_HOSTRING=1 FNX_PF_JOB=${STRATA_SPLIT_PF_JOB}
++  target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_Q4_LITE=${_q4_def} FNX_HOSTRING=1 FNX_PF_JOB=${STRATA_SPLIT_PF_JOB}
+                              FNX_DIR="${_sp}")
+   target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
+   set_target_properties(${_t} PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
+diff --git a/engine/src/split/src/card_split.hpp b/engine/src/split/src/card_split.hpp
+index 8b76e1b..ddbeec0 100644
+--- a/engine/src/split/src/card_split.hpp
++++ b/engine/src/split/src/card_split.hpp
+@@ -80,10 +80,16 @@ constexpr bool all_sound() {
+     return true;
+ }
+ }  // namespace split_check
++#if !FNX_Q4_LITE
+ static_assert(split_check::matches(split_check::K3, split_check::V3, split_check::F3), "the split rule moves three cards' split");
+ static_assert(split_check::matches(split_check::K2, split_check::V2, split_check::F2), "the split rule moves two cards' split");
+ static_assert(split_check::all_sound(), "the split rule breaks for a supported count");
+ static_assert(ncard_ok(2) && ncard_ok(3) && ncard_ok(4) && ncard_ok(6) && ncard_ok(8) && !ncard_ok(5) && !ncard_ok(7) && !ncard_ok(9),
+               "the supported counts are 2, 3, 4, 6 and 8 (the Makefile's list)");
++#else
++static_assert(split_check::all_sound(), "the split rule breaks for a supported count");
++static_assert(ncard_ok(2) && ncard_ok(4) && ncard_ok(8) && !ncard_ok(3) && !ncard_ok(5) && !ncard_ok(6),
++              "q4_lite supported card counts are 2, 4 and 8");
++#endif
+ 
+ }  // namespace fnx
+diff --git a/engine/src/split/src/df2_bridge.hpp b/engine/src/split/src/df2_bridge.hpp
+index d6051b4..e846fc7 100644
+--- a/engine/src/split/src/df2_bridge.hpp
++++ b/engine/src/split/src/df2_bridge.hpp
+@@ -17,7 +17,11 @@ namespace df2 {
+ constexpr int kRows = 8;      // block rows: the anchor + 7 masks; also the most context rows a draft() takes
+ constexpr int kDrafts = 7;
+ constexpr int kTaps = 5;      // tapped layers
++#if defined(FNX_Q4_LITE) && FNX_Q4_LITE
++constexpr int kNEmbd = 2048;
++#else
+ constexpr int kNEmbd = 2560;
++#endif
+ constexpr int kRing = 2048;   // positions of taps the drafter looks back over
+ 
+ class Bridge {
+diff --git a/engine/src/split/src/engine.cu b/engine/src/split/src/engine.cu
+index 0d7d002..fd7c1df 100644
+--- a/engine/src/split/src/engine.cu
++++ b/engine/src/split/src/engine.cu
+@@ -78,7 +78,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+     int n_pages = ctx_pages + extra_pages;
+     // prompt-path memory per card in MiB, measured (FNX_PF_TIMING "prefill buffers on card", the same for both models on 2 cards), and what must stay free beside the K/V pool: the decode buffers,
+     // graphs and cuBLAS workspaces (UD-Q4_K_XL on 2 x 48 GB: 6.5 GB are free after the weights; 8192 x 2 fits but leaves 0.8 GB, 4096 x 4 leaves 2.3 GB)
++#if FNX_Q4_LITE
++    constexpr size_t PF_MARGIN_MIB = 1024;
++#else
+     constexpr size_t PF_MARGIN_MIB = 2000;
++#endif
+     // the prompt path's chunk and pass. NVIDIA default 8192 rows and 4 chunks a pass (owner 11-03); a card whose free VRAM after the weights cannot hold that beside the K/V pool and
+     // the rest (UD-Q4_K_XL on 2 x 48 GB keeps ~12 GB) gets the largest of 8192 x 4, 8192 x 2, 4096 x 4, 4096 x 2 that fits. FNX_PF_ROWS / FNX_PF_PASS set by hand are used as given.
+     {
+@@ -862,6 +866,30 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
+                         for (int j = 0; j < 32; ++j) dst[j] = d * (float) (int8_t) src[b * 34 + 2 + j];
+                         continue;
+                     }
++                    if (pt.type == T_Q4_0) {
++                        std::memcpy(&dh, src + b * 18, 2);
++                        const float d = h2f(dh);
++                        const uint8_t* qs = src + b * 18 + 2;
++                        for (int j = 0; j < 16; ++j) {
++                            dst[j] = d * (float) ((int) (qs[j] & 15) - 8);
++                            dst[j + 16] = d * (float) ((int) (qs[j] >> 4) - 8);
++                        }
++                        continue;
++                    }
++                    if (pt.type == T_Q5_0) {
++                        uint32_t qh;
++                        std::memcpy(&dh, src + b * 22, 2);
++                        std::memcpy(&qh, src + b * 22 + 2, 4);
++                        const float d = h2f(dh);
++                        const uint8_t* qs = src + b * 22 + 6;
++                        for (int j = 0; j < 16; ++j) {
++                            const int xh0 = ((qh >> j) & 1u) << 4;
++                            const int xh1 = ((qh >> (j + 16)) & 1u) << 4;
++                            dst[j] = d * (float) ((int) ((qs[j] & 15) | xh0) - 16);
++                            dst[j + 16] = d * (float) ((int) ((qs[j] >> 4) | xh1) - 16);
++                        }
++                        continue;
++                    }
+                     std::memcpy(&dh, src + b * 18, 2);   // IQ4_NL
+                     const float d = h2f(dh);
+                     const uint8_t* qs = src + b * 18 + 2;
+@@ -907,10 +935,13 @@ void Engine::dense(const DW& W, const void* y, float* out, CardBuf& b, int T) {
+ // attention, the output projection into b.bo_a
+ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
+                        uint16_t* qsa_ring, uint16_t* qsa_pooled, int call) {
++    const bool has_qsa = L.idx_wq != nullptr || L.idx_qk.s.q != nullptr;
+     // the indexer first (it reads mixed / its q8 copy, which the projections below leave as they are)
+-    if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
+-    qsa(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, L.idx_qn, L.idx_kn, qsa_ring, qsa_pooled, b.pg, b.qsa_q, b.qsa_scores, b.qsa_cells,
+-        b.qsa_ncells, max_ctx_ / 4, ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st);
++    if (has_qsa) {
++        if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
++        qsa(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, L.idx_qn, L.idx_kn, qsa_ring, qsa_pooled, b.pg, b.qsa_q, b.qsa_scores, b.qsa_cells,
++            b.qsa_ncells, max_ctx_ / 4, ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st);
++    }
+     if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
+         L.wq.n_out + L.wk.n_out + L.wv.n_out >= 8192) {   // q, k and v in one launch (compiled for 8192 rows and more)
+         const Q8S ws[3] = {L.wq.s, L.wk.s, L.wv.s};
+@@ -923,7 +954,8 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
+         dense(L.wv, b.xq, b.v, b, T);
+     }
+     attn_prep_append(b.qg, b.k, b.v, L.q_norm, L.k_norm, kc, vc, b.pg, b.att_ring.card, T, ctl, m_.eps, rope_of(b.mrope), b.st);
+-    attn(b.qg, kc, vc, b.pg, b.att, b.att_ring, (const unsigned*) (ctl + 1), call, ctl, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells);
++    attn(b.qg, kc, vc, b.pg, b.att, b.att_ring, (const unsigned*) (ctl + 1), call, ctl, T, b.att_part, b.st,
++         has_qsa ? b.qsa_cells : nullptr, has_qsa ? b.qsa_ncells : nullptr);
+     quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
+     dense(L.wo, b.xq, b.bo_a, b, T);
+ }
+@@ -1000,8 +1032,10 @@ void Engine::enqueue(int T, bool dumps) {
+             const LayerW& L = w.L[l];
+             bool apply = pending;
+             if (l == PLE_LAYER) {
+-                hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
+-                apply = false;
++                if (apply) {
++                    hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
++                    apply = false;
++                }
+                 quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
+                 dense(w.ple_key, b.xq, b.ple_key, b, T);
+                 dense(w.ple_value, b.xq, b.ple_val, b, T);
+@@ -1012,8 +1046,8 @@ void Engine::enqueue(int T, bool dumps) {
+                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+             if (!is_attn(l)) {
+                 const int nv = w.nv(), ch = w.conv_ch();
+-                // ab beside qkvz in one launch (a fork and a join: ~5 us more; compiled for 4096..8191 rows)
+-                if (L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= 4096 && L.qkvz.n_out < 8192) {
++                // ab beside qkvz in one launch (a fork and a join: ~5 us more; compiled for 2048..8191 rows)
++                if (L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= 2048 && L.qkvz.n_out < 8192) {
+                     q8s_gemv_f32(L.qkvz.s, L.qkvz.n_out, L.qkvz.n_in, b.xq, b.qkvz, L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
+                 } else {
+                     ck(cudaEventRecord(b.fork, b.st), "fork");
+@@ -1070,8 +1104,10 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
+             const LayerW& L = w.L[l];
+             bool apply = l > 0;
+             if (l == PLE_LAYER) {
+-                hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
+-                apply = false;
++                if (apply) {
++                    hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
++                    apply = false;
++                }
+                 quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
+                 dense(w.ple_key, b.xq, b.ple_key, b, T);
+                 dense(w.ple_value, b.xq, b.ple_val, b, T);
+@@ -1149,8 +1185,10 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
+             const LayerW& L = w.L[l];
+             bool apply = l > 0;
+             if (l == PLE_LAYER) {
+-                hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
+-                apply = false;
++                if (apply) {
++                    hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
++                    apply = false;
++                }
+                 quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
+                 dense(w.ple_key, b.xq, b.ple_key, b, T);
+                 dense(w.ple_value, b.xq, b.ple_val, b, T);
+@@ -1377,9 +1415,12 @@ void Engine::mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T) {
+             q8s_gemv(mc.fc_hid.s, N, N, (const uint8_t*) b.xq + (size_t) r0 * q8_1_bytes(N), b.mtp_h2 + (size_t) r0 * N, N, std::min(MAXT, HC * T - r0), b.st);
+         add_streams(b.mtp_h2, b.mtp_e2, b.mtp_R, T, b.st);
+         hc_read(b.mtp_R, nullptr, nullptr, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
++        const bool has_qsa = L.idx_wq != nullptr || L.idx_qk.s.q != nullptr;
+         // the attention as a batched window does it, on the draft layer's slot of the pool
+-        if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
+-        else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
++        if (has_qsa) {
++            if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
++            else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
++        }
+         dense(L.wq, b.xq, b.qg, b, T);
+         dense(L.wk, b.xq, b.k, b, T);
+         dense(L.wv, b.xq, b.v, b, T);
+@@ -1390,13 +1431,15 @@ void Engine::mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T) {
+             const size_t r = (size_t) off[(size_t) i];
+             const int k = reqs[(size_t) i].T;
+             const int* lc = b.mtp_lctl + 2 * i;
+-            qsa_index(b.qsa_y + r * qsa_rows(), L.idx_qn, L.idx_kn, LD.mtp_ring, b.mtp_qsa_pooled, pg, b.qsa_q + r * 512, lc, k, eps, rope_of(LD.mrope), b.st);
++            if (has_qsa)
++                qsa_index(b.qsa_y + r * qsa_rows(), L.idx_qn, L.idx_kn, LD.mtp_ring, b.mtp_qsa_pooled, pg, b.qsa_q + r * 512, lc, k, eps, rope_of(LD.mrope), b.st);
+             attn_prep(b.qg + r * NQH * 2 * HD, b.k + r * NKVH * HD, L.q_norm, L.k_norm, NQH, NKVH, lc, k, eps, rope_of(LD.mrope), b.st);
+             kv_append(b.k + r * NKVH * HD, b.v + r * NKVH * HD, b.mtp_kc, b.mtp_vc, pg, b.att_ring.card, k, lc, b.st);
+         }
+         const LaneRows lr{b.mtp_lane_rows, b.mtp_lane_rows + MAXT};
+-        qsa_select_lanes(b.qsa_q, b.mtp_qsa_pooled, b.pg, b.qsa_scores, b.qsa_cells, b.qsa_ncells, mp, lr, T, b.att_ring.card, b.st);
+-        attn_part_lanes(b.qg, b.mtp_kc, b.mtp_vc, b.pg, lr, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells, b.att_ring.card);
++        if (has_qsa) qsa_select_lanes(b.qsa_q, b.mtp_qsa_pooled, b.pg, b.qsa_scores, b.qsa_cells, b.qsa_ncells, mp, lr, T, b.att_ring.card, b.st);
++        attn_part_lanes(b.qg, b.mtp_kc, b.mtp_vc, b.pg, lr, T, b.att_part, b.st,
++                        has_qsa ? b.qsa_cells : nullptr, has_qsa ? b.qsa_ncells : nullptr, b.att_ring.card);
+         attn_finish(b.qg, b.att, b.att_ring, (const unsigned*) (b.mtp_ctl + 1), 128, T, b.att_part, b.st);
+         quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
+         dense(L.wo, b.xq, b.bo_a, b, T);
+diff --git a/engine/src/split/src/gdn_prompt.cuh b/engine/src/split/src/gdn_prompt.cuh
+index 745c7e8..bb6935b 100644
+--- a/engine/src/split/src/gdn_prompt.cuh
++++ b/engine/src/split/src/gdn_prompt.cuh
+@@ -163,9 +163,9 @@ __global__ void __launch_bounds__(GDN_PF_THREADS) k_gdn_pf_rec(const float* __re
+ // k_gdn_ch_prep makes what does not depend on the state for every sub-chunk and head at once (T, P, G, the decays to the
+ // end, b); k_gdn_ch_rec walks the sub-chunks in order per (value head, GCB columns), the state's columns in shared
+ // memory. The sums come in another order than k_gdn_core's, row by row (fp32 either way).
+-#if FNX_HIP
+-// gfx12 has 64 KB of LDS a block: k_gdn_ch_rec takes 16 state columns (58 KB) in 128 threads, twice the blocks a head; every output's sum
+-// runs in the same order as with 32 columns, so the results are bit-identical to the CUDA build's layout
++#if FNX_HIP || FNX_ARCH < 80
++// gfx12 and Turing sm_75 have 64 KB of shared memory per block: k_gdn_ch_rec takes 16 state columns (58 KB) in 128 threads, twice the blocks a head; every output's sum
++// runs in the same order as with 32 columns, so the results are bit-identical to the 32-column layout
+ constexpr int GCH = 32, GCB = 16, GCH_THREADS = 256, GCR_THREADS = 128, GCH_REC_BLOCKS_PER_HEAD = HS / GCB;
+ #else
+ constexpr int GCH = 32, GCB = 32, GCH_THREADS = 256, GCR_THREADS = 256, GCH_REC_BLOCKS_PER_HEAD = HS / GCB;
+diff --git a/engine/src/split/src/gdn_tc_prompt.cuh b/engine/src/split/src/gdn_tc_prompt.cuh
+index da08822..44db47a 100644
+--- a/engine/src/split/src/gdn_tc_prompt.cuh
++++ b/engine/src/split/src/gdn_tc_prompt.cuh
+@@ -1,5 +1,5 @@
+ // src/split/src/gdn_tc_prompt.cuh - Strata's tensor-core chunk scan for the delta rule (src/prefill/gdn_tc.cuh) in the split's prompt GDN
+-// (FNX_PFX_GDN_TC=1, sm_80+ CUDA only; the HIP build and every card the scan does not fit keep k_gdn_ch_prep / k_gdn_ch_rec).
++// (FNX_PFX_GDN_TC=1, sm_75+ CUDA only, opt-in at 75; the HIP build and every card the scan does not fit keep k_gdn_ch_prep / k_gdn_ch_rec).
+ //
+ // Included by kernels.cu inside the anonymous namespace, after gdn_prompt.cuh (it uses HS, GCH and k_gdn_pf_norm_own from there).
+ // The algebra, the f16 hi / lo split products, the scaling by powers of two and the register-resident state are Strata's, unchanged;
+@@ -9,8 +9,13 @@
+ // that a card with 24 heads fills its SMs.  Tolerances: the harness of Strata holds this scan within 1e-4 of the fp32 chunk kernel.
+ #pragma once
+ // compiled in the part that holds gdn_prompt() only (kernels.cu is built in nine parts)
+-#if FNX_KPART == 4 && !FNX_HIP && FNX_ARCH >= 80
++#if FNX_KPART == 4 && !FNX_HIP && FNX_ARCH >= 75
+ #define FNX_GDN_TC_ON 1
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
++#define STRATA_GDN_TC_SM75 1
++#else
++#define STRATA_GDN_TC_SM75 0
++#endif
+ #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+ #define STRATA_GDN_TC_SM80 1
+ #define STRATA_GDN_CP_ASYNC 1
+@@ -142,7 +147,7 @@ __device__ __forceinline__ int gtc_scale_exp(float m) {
+ //   ldmatrix m8n8.x4.b16: lanes 8m..8m+7 give the row addresses of matrix m; a lane gets (row gid, cols 2tig, 2tig+1)
+ //                 of each matrix (the lower column in the low half), or with .trans (rows 2tig, 2tig+1; col gid)
+ __device__ __forceinline__ void gtc_ldsm_x4(uint32_t (&r)[4], const void* smem) {
+-#if STRATA_GDN_TC_SM80
++#if STRATA_GDN_TC_SM80 || STRATA_GDN_TC_SM75
+     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                  : "r"((unsigned) __cvta_generic_to_shared(smem)));
+@@ -151,7 +156,7 @@ __device__ __forceinline__ void gtc_ldsm_x4(uint32_t (&r)[4], const void* smem)
+ #endif
+ }
+ __device__ __forceinline__ void gtc_ldsm_x4_trans(uint32_t (&r)[4], const void* smem) {
+-#if STRATA_GDN_TC_SM80
++#if STRATA_GDN_TC_SM80 || STRATA_GDN_TC_SM75
+     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                  : "r"((unsigned) __cvta_generic_to_shared(smem)));
+@@ -164,6 +169,16 @@ __device__ __forceinline__ void gtc_mma_f16(float (&c)[4], const uint32_t (&a)[4
+     asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
++#elif STRATA_GDN_TC_SM75
++    // Turing has no m16n8k16 f16 mma: the same product as two m16n8k8, low k half (a0, a1; b0) then high
++    // (a2, a3; b1), both accumulating into the same FP32 c.  A's k halves are ldmatrix's matrices 0 / 1 and
++    // 2 / 3, B's are b0 / b1 (the m16n8k16 fragment layout), so no fragment changes for any caller.
++    asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
++        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
++        : "r"(a[0]), "r"(a[1]), "r"(b0));
++    asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
++        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
++        : "r"(a[2]), "r"(a[3]), "r"(b1));
+ #else
+     (void) c; (void) a; (void) b0; (void) b1; __trap();
+ #endif
+@@ -210,7 +225,7 @@ __device__ __forceinline__ void gtc_split_store4(uint16_t* hi, uint16_t* lo, flo
+ // a component each, and kept across them they cost 24 registers a thread
+ __device__ __forceinline__ float4 gtc_lds128(const float4* p) {
+     float4 v;
+-#if STRATA_GDN_TC_SM80
++#if STRATA_GDN_TC_SM80 || STRATA_GDN_TC_SM75
+     asm volatile("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];"
+                  : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                  : "r"((unsigned) __cvta_generic_to_shared(p)));
+@@ -717,6 +732,301 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
+ }
+ 
+ 
++// Adapted from Niko1221/Strata PR 9937. state=[nv][HS][HS], y=[chs][nv*HS], vmap is card-local.
++#if FNX_ARCH == 75
++constexpr int GTC_CW8 = GTS / 8;
++template <int NTL>
++constexpr size_t kTcScanSmemSm75 = (size_t) 4 * GCH * GTC_KP * 2 + (size_t) GCH * (GTS / NTL + 4) * 4 +
++                                   (size_t) 4 * GCH * GTC_PP * 2 + (size_t) GCH * 16 + 16 + (size_t) 3 * (GTC_CW8 / NTL) * 4;
++static_assert(kTcScanSmemSm75<4> == 50240, "sm75 smem");
++__device__ __forceinline__ uint32_t gtc_movm_trans(uint32_t x) {
++#if STRATA_GDN_TC_SM80 || STRATA_GDN_TC_SM75
++    uint32_t y;
++    asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(y) : "r"(x));
++    return y;
++#else
++    (void) x; __trap(); return 0u;
++#endif
++}
++// transposed pass order matching gtc_mma3_f16 bit-for-bit: B_lo.A_hi (= S_lo.K_hi), B_hi.A_lo (= S_hi.K_lo), B_hi.A_hi (= S_hi.K_hi)
++__device__ __forceinline__ void gtc_mma3_f16_t(float (&c)[4], const uint32_t (&ah)[4], const uint32_t (&al)[4], uint32_t bh0,
++                                               uint32_t bh1, uint32_t bl0, uint32_t bl1) {
++    gtc_mma_f16(c, ah, bl0, bl1);
++    gtc_mma_f16(c, al, bh0, bh1);
++    gtc_mma_f16(c, ah, bh0, bh1);
++}
++template <int NP_X = 3, int NP_Q = 3>
++__device__ __forceinline__ void gtc_prod_state_8c(const float (&s)[8][4], float sA, const uint16_t* kh, const uint16_t* kl,
++                                                  const uint16_t* qh, const uint16_t* ql, float (&x)[2][4], float (&qs)[2][4]) {
++    const int lane = threadIdx.x & 31;
++    const int a_off = (8 * ((lane >> 3) & 1) + (lane & 7)) * GTC_KP + 8 * (lane >> 4);
++#pragma unroll
++    for (int kk = 0; kk < GTS / 16; ++kk) {
++        uint32_t h0, l0, h1, l1;
++        gtc_split_f16x2(s[kk][0] * sA, s[kk][1] * sA, h0, l0);
++        gtc_split_f16x2(s[kk][2] * sA, s[kk][3] * sA, h1, l1);
++        const uint32_t bh0 = gtc_movm_trans(h0), bh1 = gtc_movm_trans(h1);
++        const uint32_t bl0 = (NP_X == 3 || NP_Q == 3) ? gtc_movm_trans(l0) : 0u;
++        const uint32_t bl1 = (NP_X == 3 || NP_Q == 3) ? gtc_movm_trans(l1) : 0u;
++#pragma unroll
++        for (int mt = 0; mt < 2; ++mt) {
++            const int o = a_off + 16 * mt * GTC_KP + 16 * kk;
++            uint32_t ah[4], al[4];
++            gtc_ldsm_x4(ah, kh + o);
++            if constexpr (NP_X == 3) {
++                gtc_ldsm_x4(al, kl + o);
++                gtc_mma3_f16_t(x[mt], ah, al, bh0, bh1, bl0, bl1);
++            } else {
++                gtc_mma_f16(x[mt], ah, bh0, bh1);
++            }
++            gtc_ldsm_x4(ah, qh + o);
++            if constexpr (NP_Q == 3) {
++                gtc_ldsm_x4(al, ql + o);
++                gtc_mma3_f16_t(qs[mt], ah, al, bh0, bh1, bl0, bl1);
++            } else {
++                gtc_mma_f16(qs[mt], ah, bh0, bh1);
++            }
++        }
++    }
++}
++template <bool SKIP, int NP_P = 3>
++__device__ __forceinline__ void gtc_prod_dt_8c(const float (&dt)[2][4], float sD, const uint16_t* ph, const uint16_t* pl,
++                                               float (&ot)[2][4]) {
++    const int lane = threadIdx.x & 31;
++    const int a_off = (8 * ((lane >> 3) & 1) + (lane & 7)) * GTC_PP + 8 * (lane >> 4);
++#pragma unroll
++    for (int ks = 0; ks < GCH / 16; ++ks) {
++        uint32_t h0, l0, h1, l1;
++        gtc_split_f16x2(dt[ks][0] * sD, dt[ks][1] * sD, h0, l0);
++        gtc_split_f16x2(dt[ks][2] * sD, dt[ks][3] * sD, h1, l1);
++        const uint32_t bh0 = gtc_movm_trans(h0), bh1 = gtc_movm_trans(h1);
++        const uint32_t bl0 = (NP_P == 3) ? gtc_movm_trans(l0) : 0u;
++        const uint32_t bl1 = (NP_P == 3) ? gtc_movm_trans(l1) : 0u;
++#pragma unroll
++        for (int mt = 0; mt < 2; ++mt) {
++            if (SKIP && ks == 1 && mt == 0) continue;
++            const int o = a_off + 16 * mt * GTC_PP + 16 * ks;
++            uint32_t ah[4], al[4];
++            gtc_ldsm_x4(ah, ph + o);
++            if constexpr (NP_P == 3) {
++                gtc_ldsm_x4(al, pl + o);
++                gtc_mma3_f16_t(ot[mt], ah, al, bh0, bh1, bl0, bl1);
++            } else {
++                gtc_mma_f16(ot[mt], ah, bh0, bh1);
++            }
++        }
++    }
++}
++template <int NP_S = 3>
++__device__ __forceinline__ void gtc_update_state_8c(float (&s)[8][4], const float (&dd)[2][4], const uint16_t* kh,
++                                                    const uint16_t* kl) {
++    const int lane = threadIdx.x & 31;
++    const int at_off = (8 * (lane >> 4) + (lane & 7)) * GTC_KP + 8 * ((lane >> 3) & 1);
++#pragma unroll
++    for (int ks = 0; ks < GCH / 16; ++ks) {
++        uint32_t h0, l0, h1, l1;
++        gtc_split_f16x2(dd[ks][0], dd[ks][1], h0, l0);
++        gtc_split_f16x2(dd[ks][2], dd[ks][3], h1, l1);
++        const uint32_t bh0 = gtc_movm_trans(h0), bh1 = gtc_movm_trans(h1);
++        const uint32_t bl0 = (NP_S == 3) ? gtc_movm_trans(l0) : 0u;
++        const uint32_t bl1 = (NP_S == 3) ? gtc_movm_trans(l1) : 0u;
++#pragma unroll
++        for (int mt = 0; mt < GTS / 16; ++mt) {
++            const int o = at_off + 16 * ks * GTC_KP + 16 * mt;
++            uint32_t ah[4], al[4];
++            gtc_ldsm_x4_trans(ah, kh + o);
++            if constexpr (NP_S == 3) {
++                gtc_ldsm_x4_trans(al, kl + o);
++                gtc_mma3_f16_t(s[mt], ah, al, bh0, bh1, bl0, bl1);
++            } else {
++                gtc_mma_f16(s[mt], ah, bh0, bh1);
++            }
++        }
++    }
++}
++
++template <int NP = 3, int NTL = 4>
++__global__ void __launch_bounds__((GTC_CW8 / NTL) * 32, 1)
++gdn_tc_scan_sm75_kernel(float* __restrict__ state, const float* __restrict__ h, const uint16_t* __restrict__ tig_,
++                        const float* __restrict__ teg, const float4* __restrict__ scg, const uint16_t* __restrict__ kqg,
++                        const uint16_t* __restrict__ pig, float* __restrict__ oc_out, int64_t t0, int nch, int64_t T, const int* vmap, int nk, int nv, int chs) {
++#if STRATA_GDN_TC_SM75
++    static_assert(NP == 1 || NP == 3, "gdn_tc_scan_sm75_kernel: NP must be 1 or 3");
++    static_assert(GTC_CW8 % NTL == 0 && ((GTC_CW8 / NTL) % 2) == 0, "gdn_tc_scan_sm75_kernel: paired warps");
++    constexpr int NW = GTC_CW8 / NTL, NT = NW * 32, VP = GTS / NTL + 4;
++    extern __shared__ __align__(16) unsigned char gtc_sm[];
++    uint16_t* kh = reinterpret_cast<uint16_t*>(gtc_sm);                 // [GCH][GTC_KP]
++    uint16_t* kl = kh + GCH * GTC_KP;
++    uint16_t* qh = kl + GCH * GTC_KP;
++    uint16_t* ql = qh + GCH * GTC_KP;
++    float* sv = reinterpret_cast<float*>(ql + GCH * GTC_KP);            // [GCH][VP]
++    uint16_t* th = reinterpret_cast<uint16_t*>(sv + GCH * VP);          // [GCH][GTC_PP]
++    uint16_t* tl = th + GCH * GTC_PP;
++    uint16_t* ph = tl + GCH * GTC_PP;
++    uint16_t* pl = ph + GCH * GTC_PP;
++    float4* sc = reinterpret_cast<float4*>(pl + GCH * GTC_PP);          // [GCH] (beta, exp(gamma), exp(gL - gamma), gamma)
++    float* ste = reinterpret_cast<float*>(sc + GCH);                    // [4] T's scale 2^-et (+ 2 pad floats)
++    float* smax = ste + 4;                                              // [3][NW] warp-pair max scratch (es, ey, ed)
++    const int vh = blockIdx.x / NTL, qhd = (vmap[vh] & 255), cb = (blockIdx.x % NTL) * (GTS / NTL);
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
++    const size_t rs = (size_t) nv * GTS;
++    auto stage = [&](int ch) {
++        const int64_t c_t0 = t0 + (int64_t) ch * GCH;
++        const int n = (int) min((int64_t) GCH, T - c_t0);
++        const uint16_t* img = kqg + ((size_t) ch * nk + qhd) * 4 * GCH * GTS;
++#pragma unroll
++        for (int m = 0; m < 4 * GCH * GTS / 8 / NT; ++m) {
++            const int pc = tid + NT * m, im = pc / (GCH * GTS / 8), t = (pc % (GCH * GTS / 8)) / (GTS / 8), r = (pc % (GTS / 8)) * 8;
++            uint16_t* dst = (im == 0 ? kh : im == 1 ? kl : im == 2 ? qh : ql) + t * GTC_KP + r;
++            gdn_cp16(reinterpret_cast<float*>(dst), reinterpret_cast<const float*>(img + (im * GCH + t) * GTS + r));
++        }
++#pragma unroll
++        for (int m = 0; m < GCH * (GTS / NTL) / 4 / NT; ++m) {
++            const int p = tid + NT * m, t = p / (GTS / NTL / 4), r = (p % (GTS / NTL / 4)) * 4;
++            float* dst = sv + t * VP + r;
++            if (t < n) gdn_cp16(dst, h + (c_t0 + t) * chs + 2 * nk * GTS + vh * GTS + cb + r);
++            else *reinterpret_cast<float4*>(dst) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++        }
++#pragma unroll
++        for (int m = 0; m < 2 * GCH * GCH / 8 / NT; ++m) {
++            const int pc = tid + NT * m, im = pc / (GCH * GCH / 8), t = (pc % (GCH * GCH / 8)) / (GCH / 8), i = (pc % (GCH / 8)) * 8;
++            const int64_t src = ((((int64_t) ch * nv + vh) * 2 + im) * GCH + t) * GCH + i;
++            const int dst = t * GTC_PP + i;
++            gdn_cp16(reinterpret_cast<float*>((im ? tl : th) + dst), reinterpret_cast<const float*>(tig_ + src));
++            gdn_cp16(reinterpret_cast<float*>((im ? pl : ph) + dst), reinterpret_cast<const float*>(pig + src));
++        }
++        if (tid < GCH) gdn_cp16(reinterpret_cast<float*>(sc + tid), reinterpret_cast<const float*>(scg + ((int64_t) ch * nv + vh) * GCH + tid));
++        if (tid == 0) gdn_cp4(ste, teg + (int64_t) ch * nv + vh);
++        gdn_cp_commit();
++    };
++    const int c0 = 8 * warp, ca = cb + c0;   // warp's 8 columns inside this value head
++    // state slice GTS[128][8] as 8 m16n8 chs-tiles: kk = rows 16*kk..16*kk+15
++    float s[8][4];
++#pragma unroll
++    for (int kk = 0; kk < GTS / 16; ++kk) {
++        const float* p0 = state + (size_t) (16 * kk + gid) * GTS + (size_t) vh * GTS * GTS + ca + 2 * tig;
++        const float* p1 = p0 + (size_t) 8 * GTS;
++        s[kk][0] = p0[0]; s[kk][1] = p0[1]; s[kk][2] = p1[0]; s[kk][3] = p1[1];
++    }
++    stage(0);
++    const float out_scale = rsqrtf((float) GTS);
++    for (int ch = 0; ch < nch; ++ch) {
++        const int64_t c_t0 = t0 + (int64_t) ch * GCH;
++        const int n = (int) min((int64_t) GCH, T - c_t0);
++        auto pair_max = [&](int slot, float wmax) {
++            float* row = smax + slot * NW;
++            if (lane == 0) row[warp] = wmax;
++            __syncthreads();
++            return fmaxf(row[warp & ~1], row[warp | 1]);
++        };
++        gdn_cp_wait_all();
++        __syncthreads();
++        // (a) X = K . GTS and QS = Q . GTS (pair_max matches the 16-col warp max bit-for-bit)
++        float m4[4] = {};
++#pragma unroll
++        for (int kk = 0; kk < GTS / 16; ++kk)
++#pragma unroll
++            for (int q = 0; q < 4; ++q) m4[q] = fmaxf(m4[q], fabsf(s[kk][q]));
++        const float ms = fmaxf(fmaxf(m4[0], m4[1]), fmaxf(m4[2], m4[3]));
++        const int es = gtc_scale_exp(pair_max(0, gtc_warp_max(ms)));
++        float x[2][4] = {}, qs[2][4] = {};
++        gtc_prod_state_8c(s, gtc_pow2(es), kh, kl, qh, ql, x, qs);
++        // (b) Y = beta_i (V - e'_i X), 0-conflict LDS.64 on sv[GCH][VP]
++        const float eS = gtc_pow2(-(8 + es));
++        float y[2][4];
++#pragma unroll
++        for (int mt = 0; mt < 2; ++mt) {
++            const int t0_ = 16 * mt + gid, t1_ = t0_ + 8;
++            const float4 s0 = gtc_lds128(sc + t0_), s1 = gtc_lds128(sc + t1_);
++            const float2 v0 = *reinterpret_cast<const float2*>(sv + t0_ * VP + c0 + 2 * tig);
++            const float2 v1 = *reinterpret_cast<const float2*>(sv + t1_ * VP + c0 + 2 * tig);
++            const float e0 = s0.y * eS, e1 = s1.y * eS;
++            y[mt][0] = s0.x * fmaf(-e0, x[mt][0], v0.x);
++            y[mt][1] = s0.x * fmaf(-e0, x[mt][1], v0.y);
++            y[mt][2] = s1.x * fmaf(-e1, x[mt][2], v1.x);
++            y[mt][3] = s1.x * fmaf(-e1, x[mt][3], v1.y);
++        }
++        // (c) D = T . Y
++        float my4[4] = {};
++#pragma unroll
++        for (int mt = 0; mt < 2; ++mt)
++#pragma unroll
++            for (int q = 0; q < 4; ++q) my4[q] = fmaxf(my4[q], fabsf(y[mt][q]));
++        const int ey = gtc_scale_exp(pair_max(1, gtc_warp_max(fmaxf(fmaxf(my4[0], my4[1]), fmaxf(my4[2], my4[3])))));
++        float d[2][4] = {};
++        gtc_prod_dt_8c<true>(y, gtc_pow2(ey), th, tl, d);
++        const float sYT = gtc_pow2(-ey) * ste[0];
++#pragma unroll
++        for (int mt = 0; mt < 2; ++mt)
++#pragma unroll
++            for (int q = 0; q < 4; ++q) d[mt][q] *= sYT;
++        // (d) o = e_t QS + P . D, coalesced float2 stores
++        float md4[4] = {};
++#pragma unroll
++        for (int mt = 0; mt < 2; ++mt)
++#pragma unroll
++            for (int q = 0; q < 4; ++q) md4[q] = fmaxf(md4[q], fabsf(d[mt][q]));
++        const int ed = gtc_scale_exp(pair_max(2, gtc_warp_max(fmaxf(fmaxf(md4[0], md4[1]), fmaxf(md4[2], md4[3])))));
++        const float sD = gtc_pow2(ed), sO = gtc_pow2(ed + 8), sOi = gtc_pow2(-(ed + 8)), eO = gtc_pow2(ed - es);
++        float o[2][4];
++#pragma unroll
++        for (int mt = 0; mt < 2; ++mt) {
++            const float e0 = gtc_lds128(sc + 16 * mt + gid).y * eO;
++            const float e1 = gtc_lds128(sc + 16 * mt + gid + 8).y * eO;
++            o[mt][0] = qs[mt][0] * e0; o[mt][1] = qs[mt][1] * e0;
++            o[mt][2] = qs[mt][2] * e1; o[mt][3] = qs[mt][3] * e1;
++        }
++        gtc_prod_dt_8c<true>(d, sD, ph, pl, o);
++#pragma unroll
++        for (int mt = 0; mt < 2; ++mt) {
++            const int t0_ = 16 * mt + gid;
++            if (t0_ < n) {
++                *reinterpret_cast<float2*>(oc_out + (c_t0 + t0_) * rs + (size_t) vh * GTS + ca + 2 * tig) =
++                    make_float2((o[mt][0] * sOi) * out_scale, (o[mt][1] * sOi) * out_scale);
++            }
++            const int t1_ = t0_ + 8;
++            if (t1_ < n) {
++                *reinterpret_cast<float2*>(oc_out + (c_t0 + t1_) * rs + (size_t) vh * GTS + ca + 2 * tig) =
++                    make_float2((o[mt][2] * sOi) * out_scale, (o[mt][3] * sOi) * out_scale);
++            }
++        }
++        // (e) GTS = eL S0 + K^T . Dd; this is the chunk's last read of the k / q, v, T and P buffers
++        const float sPre = gtc_lds128(sc + GCH - 1).y * sO;
++#pragma unroll
++        for (int kk = 0; kk < GTS / 16; ++kk)
++#pragma unroll
++            for (int q = 0; q < 4; ++q) s[kk][q] *= sPre;
++        float dd[2][4];
++#pragma unroll
++        for (int mt = 0; mt < 2; ++mt) {
++            const float f0 = gtc_lds128(sc + 16 * mt + gid).z * sD;
++            const float f1 = gtc_lds128(sc + 16 * mt + gid + 8).z * sD;
++            dd[mt][0] = d[mt][0] * f0; dd[mt][1] = d[mt][1] * f0;
++            dd[mt][2] = d[mt][2] * f1; dd[mt][3] = d[mt][3] * f1;
++        }
++        gtc_update_state_8c(s, dd, kh, kl);
++#pragma unroll
++        for (int kk = 0; kk < GTS / 16; ++kk)
++#pragma unroll
++            for (int q = 0; q < 4; ++q) s[kk][q] *= sOi;
++        // single buffer: every warp is past (e); the next chunk lands now and is published by the barrier a chunk
++        __syncthreads();
++        if (ch + 1 < nch) stage(ch + 1);
++    }
++#pragma unroll
++    for (int kk = 0; kk < GTS / 16; ++kk) {
++        float* p0 = state + (size_t) (16 * kk + gid) * GTS + (size_t) vh * GTS * GTS + ca + 2 * tig;
++        float* p1 = p0 + (size_t) 8 * GTS;
++        p0[0] = s[kk][0]; p0[1] = s[kk][1];
++        p1[0] = s[kk][2]; p1[1] = s[kk][3];
++    }
++#else
++    (void) state; (void) h; (void) tig_; (void) teg; (void) scg; (void) kqg; (void) pig; (void) oc_out;
++    (void) t0; (void) nch; (void) T;
++    __trap();
++#endif
++}
++#endif
+ // ---- the launcher: false when the scan cannot run here (the caller then takes k_gdn_ch_prep / k_gdn_ch_rec).  xc: the conv output rows
+ // (q | k | v, row stride (2 nk + nv) HS), ab / dt / a: the gate inputs as for k_gdn_ch_prep, S: [nv][HS][HS], y32: [C][nv HS].
+ template <int NTL>
+@@ -732,6 +1042,33 @@ inline bool gdn_tc_run(const float* xc, const float* ab, const float* dt, const
+         cudaGetLastError();
+         return false;
+     }
++#if FNX_ARCH == 75
++    const char* flag = std::getenv("FNX_PFX_GDN_TC75");
++    if (!flag || std::strcmp(flag, "1")) return false;
++    int minor = 0;
++    if (major != 7 || cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,dev) != cudaSuccess ||
++        minor != 5 || dev < 0 || dev >= 16 || (size_t)smem < kTcScanSmemSm75<4> ||
++        (size_t)smem < kTcPrepSmem || nv <= 0 || nk <= 0) return false;
++    const GtcScratch sc = gtc_scratch(nk, nv);
++    if (sc.ti == nullptr) return false;
++    static bool attrs[16] = {};
++    if (!attrs[dev]) {
++        if (cudaFuncSetAttribute(gdn_tc_scan_sm75_kernel<3,4>,cudaFuncAttributeMaxDynamicSharedMemorySize,(int)kTcScanSmemSm75<4>) != cudaSuccess ||
++            cudaFuncSetAttribute(gdn_tc_prep_kernel,cudaFuncAttributeMaxDynamicSharedMemorySize,(int)kTcPrepSmem) != cudaSuccess) {
++            cudaGetLastError(); return false;
++        }
++        std::fprintf(stderr, "split: SM75 GDN scan enabled on %d, nk=%d nv=%d smem=%zu\n",dev,nk,nv,kTcScanSmemSm75<4>);
++        attrs[dev] = true;
++    }
++    const int chs = (2 * nk + nv) * HS;
++    for (int t0=0;t0<C;t0+=GTC_GSB) {
++        const int nch=(std::min(GTC_GSB,C-t0)+GCH-1)/GCH;
++        gdn_tc_prep_kernel<<<dim3((unsigned)nch,(unsigned)nv),256,kTcPrepSmem,s>>>(xc,ab,dt,a,vmap,sc.ti,sc.te,sc.sc,sc.kq,sc.pi,nk,nv,chs,t0,C);
++        gdn_tc_scan_sm75_kernel<3,4><<<nv*4,128,kTcScanSmemSm75<4>,s>>>(S,xc,sc.ti,sc.te,sc.sc,sc.kq,sc.pi,y32,t0,nch,C,vmap,nk,nv,chs);
++    }
++    // No retry on a partially modified state. Let the caller's ck_launch report launch errors.
++    return true;
++#else
+     if (major < 8 || (size_t) smem < kTcScanSmemSplit || nv <= 0 || nk <= 0) return false;
+     const GtcScratch sc = gtc_scratch(nk, nv);
+     if (sc.ti == nullptr) return false;
+@@ -757,5 +1094,6 @@ inline bool gdn_tc_run(const float* xc, const float* ab, const float* dt, const
+ #undef GTC_SCAN
+     }
+     return cudaGetLastError() == cudaSuccess;
++#endif
+ }
+-#endif   // FNX_KPART == 4 && !FNX_HIP && FNX_ARCH >= 80
++#endif   // FNX_KPART == 4 && !FNX_HIP && FNX_ARCH >= 75
+diff --git a/engine/src/split/src/gguf.cpp b/engine/src/split/src/gguf.cpp
+index 43f1362..54d750e 100644
+--- a/engine/src/split/src/gguf.cpp
++++ b/engine/src/split/src/gguf.cpp
+@@ -130,35 +130,91 @@ static int convert_threads(int jobs) {
+     return std::max(1, std::min(n, jobs));
+ }
+ 
+-Gguf::Gguf(const std::string& first) {
+-    std::smatch m;
+-    static const std::regex split(R"((.*-)(\d{5})(-of-)(\d{5})(\.gguf)$)");
+-    if (std::regex_match(first, m, split)) {
+-        const int n = std::stoi(m[4]);
+-        for (int i = 1; i <= n; ++i) {
+-            char num[8];
+-            std::snprintf(num, sizeof num, "%05d", i);
+-            load_shard(m[1].str() + num + m[3].str() + m[4].str() + m[5].str(), i == 1);
++Gguf::Gguf(const std::string& first, const std::string& ple_gguf) {
++    auto load_any = [&](const std::string& path, bool meta, bool only_ple) {
++        std::smatch m;
++        static const std::regex split(R"((.*-)(\d{5})(-of-)(\d{5})(\.gguf)$)");
++        if (std::regex_match(path, m, split)) {
++            const int n = std::stoi(m[4]);
++            for (int i = 1; i <= n; ++i) {
++                char num[8];
++                std::snprintf(num, sizeof num, "%05d", i);
++                load_shard(m[1].str() + num + m[3].str() + m[4].str() + m[5].str(), meta && i == 1, only_ple);
++            }
++        } else {
++            load_shard(path, meta, only_ple);
+         }
+-    } else {
+-        load_shard(first, true);
++    };
++    load_any(first, true, false);
++    if (!ple_gguf.empty()) {
++        tensors_.erase("per_layer_token_embd.weight");
++        load_any(ple_gguf, false, true);
+     }
++    split_merged_q4();
+     convert_small_tensors();
+ }
+ 
+-// A file with routed experts in the IQ types or Strata's 2-bit type (the ISTA IQ3_S set) also keeps its dense matrices, routers,
+-// embeddings and projections in K-quants, IQ4_XS and BF16, which the engine does not read. Those are dequantized and written
+-// again as Q8_0 (F32 for the small ones), once, here; the routed experts are left as they are. A file without such experts
+-// (UD-Q4_K_XL, Q8_0) is not touched at all: the check below is the only difference for it.
++// Qwen4-35B-A3B published GGUFs merge attn_qkv+attn_gate, ssm_beta+ssm_alpha, and hc_{attn,ffn}_down+inject along ne1.
++// Quantized rows block along ne0, so each split is a byte-exact zero-copy view of the mapped shard.
++void Gguf::split_merged_q4() {
++    auto it_arch = strs_.find("general.architecture");
++    if (it_arch == strs_.end() || it_arch->second != "qwen4exp") return;
++    const std::string p = "qwen4exp.";
++    if (!ints_.count(p + "block_count") || !ints_.count(p + "ssm.state_size") || !ints_.count(p + "ssm.group_count") ||
++        !ints_.count(p + "ssm.inner_size") || !ints_.count(p + "hyper_connection.count") || !ints_.count(p + "hyper_connection.low_rank"))
++        return;
++    const int64_t bc = ints_[p + "block_count"];
++    const int64_t n_mtp = ints_.count(p + "nextn_predict_layers") ? ints_[p + "nextn_predict_layers"] : 0;
++    const int64_t trunk = bc - n_mtp;
++    const int64_t state = ints_[p + "ssm.state_size"], group = ints_[p + "ssm.group_count"], inner = ints_[p + "ssm.inner_size"];
++    const int64_t hc = ints_[p + "hyper_connection.count"], lr = ints_[p + "hyper_connection.low_rank"];
++    const int64_t qkv_w = 2 * state * group + inner, gate_w = inner, beta_w = inner / state;
++    auto slice = [&](const std::string& src_name, const std::string& a_name, int64_t a_rows, const std::string& b_name, int64_t b_rows) {
++        auto it = tensors_.find(src_name);
++        if (it == tensors_.end() || tensors_.count(a_name)) return;
++        const Tensor src = it->second;
++        if (src.ne[1] != a_rows + b_rows) return;
++        const size_t rb = src.row_bytes();
++        Tensor ta = src, tb = src;
++        ta.name = a_name; ta.ne[1] = a_rows; ta.nbytes = (size_t) a_rows * rb;
++        tb.name = b_name; tb.ne[1] = b_rows; tb.nbytes = (size_t) b_rows * rb;
++        tb.data = src.data + (size_t) a_rows * rb;
++        tb.offset = src.offset + (uint64_t) a_rows * rb;
++        tensors_[a_name] = ta;
++        tensors_[b_name] = tb;
++    };
++    int split_cnt = 0;
++    for (int64_t l = 0; l < trunk; ++l) {
++        const std::string b = "blk." + std::to_string(l) + ".";
++        const size_t before = tensors_.size();
++        slice(b + "attn_qkv_gate.weight", b + "attn_qkv.weight", qkv_w, b + "attn_gate.weight", gate_w);
++        slice(b + "ssm_beta_alpha.weight", b + "ssm_beta.weight", beta_w, b + "ssm_alpha.weight", beta_w);
++        slice(b + "hc_attn_down_inject.weight", b + "hc_attn_down.weight", lr, b + "hc_attn_inject.weight", hc);
++        slice(b + "hc_ffn_down_inject.weight", b + "hc_ffn_down.weight", lr, b + "hc_ffn_inject.weight", hc);
++        split_cnt += (int) (tensors_.size() - before) / 2;
++    }
++    if (split_cnt) std::fprintf(stderr, "gguf: split %d merged qwen4exp tensors into zero-copy views\n", split_cnt);
++}
++
++// Convert any dense/small tensor whose type the split engine does not read directly to Q8_0/F32, and any 256-value-block
++// routed ffn_down_exps.weight (Q4_K, IQ4_XS, etc.) to IQ4_NL (32-value block, 4.5 bpw) so k_moe_down and block32 slicing
++// work cleanly on every card count.
+ void Gguf::convert_small_tensors() {
+-    bool mixed = false;
++    bool has_iq = false;
+     for (const auto& kv : tensors_)
+-        mixed |= kv.second.type == T_IQ2_S || kv.second.type == T_IQ3_XXS || kv.second.type == T_IQ3_S || kv.second.type == T_Q2_0;
+-    iq_experts_ = mixed;
+-    if (!mixed) return;
+-    // #5800: every tensor is converted on its own (its own input, its own output vector), so the conversions run on several threads: one thread took 62 s of
+-    // a 122 s cold load of the ISTA IQ3_S set on a 12-core Xeon.  The jobs and their output slots are made in the map's order first, so owned_ holds
+-    // the same vectors in the same order as before and the bytes do not depend on the thread count.  STRATA_CONVERT_THREADS=1 is the old single-threaded loop.
++        has_iq |= kv.second.type == T_IQ2_S || kv.second.type == T_IQ3_XXS || kv.second.type == T_IQ3_S ||
++                  kv.second.type == T_IQ4_XS || kv.second.type == T_Q2_0;
++    iq_experts_ = has_iq;
++    int64_t trunk = -1;
++    if (ints_.count("qwen4exp.block_count")) {
++        const int64_t n_mtp = ints_.count("qwen4exp.nextn_predict_layers") ? ints_["qwen4exp.nextn_predict_layers"] : 0;
++        trunk = ints_["qwen4exp.block_count"] - n_mtp;
++    }
++    auto is_mtp_blk = [&](const std::string& name) -> bool {
++        if (trunk <= 0 || name.rfind("blk.", 0) != 0) return false;
++        const long l = std::strtol(name.c_str() + 4, nullptr, 10);
++        return l >= trunk;
++    };
+     struct Job {
+         Tensor* t;
+         uint32_t want;   // the type to convert to
+@@ -166,18 +222,30 @@ void Gguf::convert_small_tensors() {
+         std::vector<uint8_t>* out;
+     };
+     std::vector<Job> jobs;
++    int down_converted = 0;
+     for (auto& kv : tensors_) {
+         Tensor& t = kv.second;
++        if (is_mtp_blk(t.name)) continue;
+         if (t.type == T_Q2_0) {   // the routed down experts of some layers: the same values as Q4_0 blocks
+             owned_.emplace_back();
+             jobs.push_back({&t, 0, true, &owned_.back()});
+             continue;
+         }
++        // routed ffn_down_exps.weight must use 32-value blocks for k_moe_down (DN_U=32) and column slicing across cards
++        const std::string dsuf = ".ffn_down_exps.weight";
++        if (t.name.size() >= dsuf.size() && t.name.compare(t.name.size() - dsuf.size(), dsuf.size(), dsuf) == 0 &&
++            type_info(t.type).block > 32) {
++            owned_.emplace_back();
++            jobs.push_back({&t, T_IQ4_NL, false, &owned_.back()});
++            ++down_converted;
++            continue;
++        }
+         const uint32_t want = conv::wanted_type(t.name);
+         if (want == 0xFFFFFFFFu || want == t.type) continue;
+         owned_.emplace_back();
+         jobs.push_back({&t, want, false, &owned_.back()});
+     }
++    if (jobs.empty()) return;
+     const int n_threads = convert_threads((int) jobs.size());
+     std::atomic<size_t> next{0};
+     std::exception_ptr failed;
+@@ -207,7 +275,8 @@ void Gguf::convert_small_tensors() {
+     }
+     if (failed) std::rethrow_exception(failed);
+     converted_ = (int) jobs.size();
+-    std::fprintf(stderr, "gguf: %d dense/small tensors converted to Q8_0/F32 at load (the file's routed experts keep their types)\n", converted_);
++    std::fprintf(stderr, "gguf: %d tensors converted at load (%d dense/small -> Q8_0/F32, %d routed down_exps -> IQ4_NL)\n",
++                 converted_, converted_ - down_converted, down_converted);
+ }
+ 
+ Gguf::~Gguf() {
+@@ -223,7 +292,7 @@ Gguf::~Gguf() {
+     }
+ }
+ 
+-void Gguf::load_shard(const std::string& path, bool meta) {
++void Gguf::load_shard(const std::string& path, bool meta, bool only_ple) {
+     Map mp;
+     mp.path = path;
+ #ifdef _WIN32
+@@ -343,6 +412,7 @@ void Gguf::load_shard(const std::string& path, bool meta) {
+             __builtin_add_overflow(data0, offs[i], &end) || __builtin_add_overflow(end, nbytes, &end) ||
+             end > mp.size)
+             throw std::runtime_error("gguf: tensor " + t.name + " runs past the end of " + path);
++        if (only_ple && t.name != "per_layer_token_embd.weight") continue;
+         t.nbytes = (size_t) nbytes;
+         t.data = (const uint8_t*) mp.base + data0 + offs[i];
+         t.shard = (int) maps_.size() - 1;
+diff --git a/engine/src/split/src/gguf.hpp b/engine/src/split/src/gguf.hpp
+index 88d0dc3..8b5d6ae 100644
+--- a/engine/src/split/src/gguf.hpp
++++ b/engine/src/split/src/gguf.hpp
+@@ -47,7 +47,7 @@ struct Tensor {
+ 
+ class Gguf {
+ public:
+-    explicit Gguf(const std::string& first_shard);   // finds the other "-0000N-of-0000M" shards beside it
++    explicit Gguf(const std::string& first_shard, const std::string& ple_gguf = "");   // finds the other "-0000N-of-0000M" shards beside it
+     ~Gguf();
+     const Tensor& t(const std::string& name) const;          // throws when missing
+     const Tensor* find(const std::string& name) const;
+@@ -96,7 +96,8 @@ private:
+     std::deque<std::vector<uint8_t>> owned_;   // tensors converted at load (tensor_convert.hpp): their bytes live here, not in a file
+     int converted_ = 0;
+     bool iq_experts_ = false;
+-    void load_shard(const std::string& path, bool meta);
++    void load_shard(const std::string& path, bool meta, bool only_ple = false);
++    void split_merged_q4();
+     void convert_small_tensors();
+ };
+ 
+diff --git a/engine/src/split/src/hc.cuh b/engine/src/split/src/hc.cuh
+index 51ddeb3..a7e11d0 100644
+--- a/engine/src/split/src/hc.cuh
++++ b/engine/src/split/src/hc.cuh
+@@ -16,7 +16,12 @@ namespace {
+ 
+ // row groups of 96 rows: lo's quantization blocks (32 rows) never straddle two groups
+ constexpr int H_SL = 512, H_NS = D / H_SL, H_SPS = N / H_SL, H_RPG = 96;
++#if FNX_Q4_LITE
++// q4_lite: D=8192 -> H_NS=16, N=2048 -> 64 up blocks of 32 columns, so H_RG=4 (grp 3 is padding on down, active on up)
++constexpr int H_ROWS = LR + HC, H_RG = 4;
++#else
+ constexpr int H_ROWS = LR + HC, H_RG = (H_ROWS + H_RPG - 1) / H_RPG;
++#endif
+ static_assert(H_RPG % 32 == 0, "lo blocks inside a group");
+ constexpr int H_TPRD = 8, H_DT = (H_RPG * H_TPRD + 31) / 32 * 32, H_BLOCKS = H_NS * H_RG;
+ // up: 32 columns per block, H_TPRU lanes per column; lane b < LR / 32 takes lo's 32-value block b
+diff --git a/engine/src/split/src/kernels.cu b/engine/src/split/src/kernels.cu
+index 36f8d3d..4614a9a 100644
+--- a/engine/src/split/src/kernels.cu
++++ b/engine/src/split/src/kernels.cu
+@@ -1591,14 +1591,13 @@ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, voi
+         return;
+     }
+     int grid = std::max(4, std::min(T > MAXT ? 240 : 40, (T * NP / NCARD + 255) / 256));
+-#if FNX_HIP
+-    // FNX_RING_GRID=n (screen): the one-hop window sum on n blocks of 256 threads instead of at most 40; at 16 rows the 17 blocks left each thread 3-4 elements to push and then wait for
+-    // one after the other, a remote round trip each
+-    if (T <= MAXT) {
++    if (r.onehop && T <= MAXT) {
++        // One-hop all-to-all touches all T * NP elements (not T * NP / NCARD): launch 1 thread per element
++        // (up to 64 blocks = 16,384 threads, <= 1.6 blocks/SM on T4's 40 SMs) so every card pushes & polls in 1 wave
++        // instead of NCARD sequential PCIe host round-trips. FNX_RING_GRID overrides for A/B sweeps.
+         static const int g = (int) env_int("FNX_RING_GRID", 0);
+-        if (g > 0) grid = std::min(g, (T * NP + 255) / 256);
++        grid = g > 0 ? std::min(g, (T * NP + 255) / 256) : std::max(4, std::min(64, (T * NP + 255) / 256));
+     }
+-#endif
+     if (r.peer && T <= MAXT) {
+         k_ring_a2a_push<<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
+         ck_launch("ring_sum (one hop, peer push)");
+@@ -2009,7 +2008,7 @@ static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, con
+     // FNX_PFX_GDN_TC: on by default on NVIDIA sm_80+ except for the IQ3_S-type sets (FNX_PFX_GDN_TC=0/1 overrides): Strata's tensor-core chunk scan (gdn_tc_prompt.cuh); false -> this card cannot run it, the sub-chunk kernels below do
+     static const int gdn_tc_env = (int) fnx::env_int("FNX_PFX_GDN_TC", -1);   // -1: the file decides (gdn_tc_set_default)
+     const bool gdn_tc = gdn_tc_env >= 0 ? gdn_tc_env != 0 : g_gdn_tc_default.load();
+-    if (gdn_tc && gdn_tc_run(xc, ab, dt, a, S, y32, nk, nv, vmap, C, s)) {
++    if (gdn_tc && (FNX_ARCH != 75 || C >= 1024) && gdn_tc_run(xc, ab, dt, a, S, y32, nk, nv, vmap, C, s)) {
+         k_gdn_pf_norm_own<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, y32, nk, nv, eps);
+         ck_launch("gdn_prompt");
+         return;
+@@ -2417,7 +2416,7 @@ void q8s_gemv_f32(const Q8S& w, int rows, int cols, const void* y, float* out, c
+     if (rows >= 8192) q8s_ab_launch<4>(g, rows, cols, yq, W, x, yf, rf, T, s);
+     else q8s_ab_launch<2>(g, rows, cols, yq, W, x, yf, rf, T, s);
+ #else
+-    if (rows < 4096 || rows >= 8192) throw std::runtime_error("q8s_gemv_f32: compiled for 4096..8191 rows (qkvz)");
++    if (rows < 2048 || rows >= 8192) throw std::runtime_error("q8s_gemv_f32: compiled for 2048..8191 rows (qkvz)");
+     q8s_ab_launch<2>(g, rows, cols, yq, W, x, yf, rf, T, s);
+ #endif
+     ck_launch("q8s_gemv_f32");
+diff --git a/engine/src/split/src/kernels.hpp b/engine/src/split/src/kernels.hpp
+index 7ab42bf..c95660b 100644
+--- a/engine/src/split/src/kernels.hpp
++++ b/engine/src/split/src/kernels.hpp
+@@ -151,6 +151,8 @@ __host__ __device__ inline int kv_local_block(int j) { return j / NCARD; }
+ // the 27B's pages hold S27_PP positions in S27_SLOTS slots, laid out as s27_attn.cuh says. The blocks and slots here are
+ // Flash-Next's, for the attention kernels of kernels.cu a 27B build compiles and never launches
+ constexpr int KVP_BLOCKS = 48, KVP_POS = S27_PP, KVP_SLOTS = 13;
++#elif FNX_Q4_LITE
++constexpr int KVP_BLOCKS = 48, KVP_POS = 192, KVP_SLOTS = 11;   // slots: 10 attention layers + the draft layer
+ #else
+ constexpr int KVP_BLOCKS = 48, KVP_POS = 192, KVP_SLOTS = 13;   // slots: 12 attention layers + the draft layer
+ #endif
+diff --git a/engine/src/split/src/model.cpp b/engine/src/split/src/model.cpp
+index f5c2eed..fda4aa3 100644
+--- a/engine/src/split/src/model.cpp
++++ b/engine/src/split/src/model.cpp
+@@ -964,12 +964,19 @@ struct MtpFiles {
+         // FNX_MTP_EXPERTS: q2_0 is Strata's experts.bin (unpacked to Q4_0 blocks), q4_0 is tools/mtp_experts.py's
+         // experts-q4_0.bin, made from the BF16 checkpoint; the same VRAM either way. Q8_0 drafted exactly as Q4_0 did
+         // for ~420 MiB more a card, which the arena's reserve does not count: not offered.
+-        const char* ex_s = std::getenv("FNX_MTP_EXPERTS");
+-        const std::string ex = ex_s ? ex_s : "q2_0";   // strata-split: Strata's draft-layer files (mtp/rt), no download; FNX_MTP_EXPERTS=q4_0 for sFNX's
+-        if (ex == "q2_0") experts(dir + "/experts.bin");
+-        else if (ex == "q4_0") experts_blocks(dir + "/experts-q4_0.bin", T_Q4_0, 18);
+-        else throw std::runtime_error("mtp: FNX_MTP_EXPERTS=" + ex + ": q2_0 or q4_0");
+-        std::fprintf(stderr, "fnx: draft layer experts %s\n", ex.c_str());
++        // Auto-detect Strata's native qwen4_mtp_rt.py pack (experts.txt present) before Flash-Next's q2_0/q4_0 format
++        std::ifstream ex_txt(dir + "/experts.txt");
++        if (ex_txt) {
++            experts_native(dir + "/experts.bin", ex_txt);
++            std::fprintf(stderr, "fnx: draft layer experts native (type %u)\n", etype);
++        } else {
++            const char* ex_s = std::getenv("FNX_MTP_EXPERTS");
++            const std::string ex = ex_s ? ex_s : "q2_0";   // strata-split: Strata's draft-layer files (mtp/rt), no download; FNX_MTP_EXPERTS=q4_0 for sFNX's
++            if (ex == "q2_0") experts(dir + "/experts.bin");
++            else if (ex == "q4_0") experts_blocks(dir + "/experts-q4_0.bin", T_Q4_0, 18);
++            else throw std::runtime_error("mtp: FNX_MTP_EXPERTS=" + ex + ": q2_0 or q4_0");
++            std::fprintf(stderr, "fnx: draft layer experts %s\n", ex.c_str());
++        }
+         views();
+     }
+     ~MtpFiles() {
+@@ -995,7 +1002,7 @@ struct MtpFiles {
+         constexpr size_t ROW_GU = H / 4, ROW_D = F / 4, SC_GU = H / 64, SC_D = F / 64;
+         constexpr size_t O_D = 2ull * F * ROW_GU, O_GS = O_D + (size_t) H * ROW_D, O_DS = O_GS + 2ull * F * SC_GU * 2;
+         constexpr size_t BLOB = O_DS + (size_t) H * SC_D * 2;
+-#if !FNX_27B
++#if !FNX_27B && !FNX_Q4_LITE
+         static_assert(BLOB == 1382400, "Strata's Q2_0 expert blob");
+ #endif
+         std::FILE* f = std::fopen(path.c_str(), "rb");
+@@ -1035,6 +1042,44 @@ struct MtpFiles {
+         }
+         std::fclose(f);
+     }
++    // Strata qwen4_mtp_rt.py native format: per expert e: [gate_e (FF x gu_row), up_e (FF x gu_row), down_e (N x d_row)]
++    void experts_native(const std::string& path, std::ifstream& txt) {
++        int gu_type = -1, d_type = -1, ne = 0, nh = 0, nf = 0;
++        size_t blob = 0;
++        std::string k, v;
++        while (txt >> k >> v) {
++            if (k == "gu_type") gu_type = std::stoi(v);
++            else if (k == "d_type") d_type = std::stoi(v);
++            else if (k == "n_expert") ne = std::stoi(v);
++            else if (k == "n_embd") nh = std::stoi(v);
++            else if (k == "n_ff") nf = std::stoi(v);
++            else if (k == "blob_bytes") blob = (size_t) std::stoull(v);
++        }
++        if (ne != NEXP || nh != N || nf != FF)
++            throw std::runtime_error("mtp: experts.txt geometry (" + std::to_string(ne) + "x" + std::to_string(nh) + "x" + std::to_string(nf) +
++                                     ") does not match build (" + std::to_string(NEXP) + "x" + std::to_string(N) + "x" + std::to_string(FF) + ")");
++        if (gu_type != d_type) throw std::runtime_error("mtp: experts.txt gu_type != d_type not supported");
++        const TypeInfo ti = type_info((uint32_t) gu_type);
++        if (ti.block != 32) throw std::runtime_error("mtp: experts.txt needs 32-value block quant (e.g. Q4_0), got type " + std::to_string(gu_type));
++        const size_t qrow_gu = (size_t) (N / ti.block) * ti.bytes, qrow_d = (size_t) (FF / ti.block) * ti.bytes;
++        const size_t g_sz = (size_t) FF * qrow_gu, d_sz = (size_t) N * qrow_d;
++        if (blob != 2 * g_sz + d_sz) throw std::runtime_error("mtp: experts.txt blob_bytes mismatch");
++        gate_b.resize((size_t) NEXP * g_sz);
++        up_b.resize((size_t) NEXP * g_sz);
++        down_b.resize((size_t) NEXP * d_sz);
++        etype = (uint32_t) gu_type;
++        std::FILE* f = std::fopen(path.c_str(), "rb");
++        if (!f) throw std::runtime_error("mtp: cannot open " + path);
++        for (int e = 0; e < NEXP; ++e) {
++            if (std::fread(&gate_b[(size_t) e * g_sz], 1, g_sz, f) != g_sz ||
++                std::fread(&up_b[(size_t) e * g_sz], 1, g_sz, f) != g_sz ||
++                std::fread(&down_b[(size_t) e * d_sz], 1, d_sz, f) != d_sz) {
++                std::fclose(f);
++                throw std::runtime_error("mtp: " + path + " is truncated at expert " + std::to_string(e));
++            }
++        }
++        std::fclose(f);
++    }
+     // experts-q4_0.bin / experts-q8_0.bin: gate, up, down, each [512][rows] rows of 32-value blocks of `bb` bytes
+     void experts_blocks(const std::string& path, uint32_t type, size_t bb) {
+         const size_t qrow_gu = (size_t) N / 32 * bb, qrow_d = (size_t) FF / 32 * bb;
+@@ -1142,13 +1187,16 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
+     w.wo = up.dense(up.cols(f["self_attn.o_proj.weight"], woblocks));
+     w.q_norm = up.f32(f["self_attn.q_norm.weight"], HD);
+     w.k_norm = up.f32(f["self_attn.k_norm.weight"], HD);
+-    const Tensor& iqk = f["self_attn.indexer.index_qk_proj.weight"];
+-    if (iqk.ne[1] != (QSA_HEADS + 1) * QSA_KEY || iqk.ne[0] != N)
+-        throw std::runtime_error("mtp: " + iqk.name + " is " + std::to_string(iqk.ne[0]) + " by " + std::to_string(iqk.ne[1]) + ", not the " +
+-                                 std::to_string(N) + " by " + std::to_string((QSA_HEADS + 1) * QSA_KEY) + " (queries then key) it reads");
+-    w.idx_qk = up.dense(up.rows(iqk, range(0, (QSA_HEADS + 1) * QSA_KEY)));
+-    w.idx_qn = up.f32(f["self_attn.indexer.q_layernorm.weight"], QSA_KEY);
+-    w.idx_kn = up.f32(f["self_attn.indexer.k_layernorm.weight"], QSA_KEY);
++    const bool has_idx = f.t.count("self_attn.indexer.index_qk_proj.weight") != 0;
++    if (has_idx) {
++        const Tensor& iqk = f["self_attn.indexer.index_qk_proj.weight"];
++        if (iqk.ne[1] != (QSA_HEADS + 1) * QSA_KEY || iqk.ne[0] != N)
++            throw std::runtime_error("mtp: " + iqk.name + " is " + std::to_string(iqk.ne[0]) + " by " + std::to_string(iqk.ne[1]) + ", not the " +
++                                     std::to_string(N) + " by " + std::to_string((QSA_HEADS + 1) * QSA_KEY) + " (queries then key) it reads");
++        w.idx_qk = up.dense(up.rows(iqk, range(0, (QSA_HEADS + 1) * QSA_KEY)));
++        w.idx_qn = up.f32(f["self_attn.indexer.q_layernorm.weight"], QSA_KEY);
++        w.idx_kn = up.f32(f["self_attn.indexer.k_layernorm.weight"], QSA_KEY);
++    }
+     w.gu_e = up.expert_rows2(f.gate, f.up, c.ff0, c.ff1, w.gu_e_stride);
+     w.down_e = up.expert_cols(f.down, c.ff0 / 32, c.ff1 / 32, w.down_e_stride);
+     w.sh_gu = up.dense(up.rows2(f["mlp.shared_expert.gate_proj.weight"], range(c.ff0, c.ff1), f["mlp.shared_expert.up_proj.weight"],
+@@ -1163,8 +1211,9 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
+     mc.mix_up = q8("hyper_connection_mixer.input_mix_weight_up.weight");
+     std::vector<int> rows(vocab.begin() + mc.dv0, vocab.begin() + mc.dv1);
+     mc.head = up.dense(up.rows(*m.g.find("output.weight"), rows));
+-    for (const DW* d : {&mc.head, &w.wq, &w.wk, &w.wv, &w.wo, &w.idx_qk, &w.sh_gu, &w.sh_down, &mc.fc_emb, &mc.fc_hid})
++    for (const DW* d : {&mc.head, &w.wq, &w.wk, &w.wv, &w.wo, &w.sh_gu, &w.sh_down, &mc.fc_emb, &mc.fc_hid})
+         if (!d->s.q) throw std::runtime_error("mtp: a projection is not Q8_0");
++    if (has_idx && !w.idx_qk.s.q) throw std::runtime_error("mtp: indexer projection is not Q8_0");
+ }
+ 
+ }  // namespace
+@@ -1292,7 +1341,7 @@ static void check_supported(const Gguf& g) {
+     }
+ }
+ 
+-Model::Model(const std::string& path, Load how, Store* store, const std::string* image) : g(path) {
++Model::Model(const std::string& path, Load how, Store* store, const std::string* image, const std::string& ple_gguf) : g(path, ple_gguf) {
+     // the cards first: reading the embeddings into RAM below takes seconds on a cold cache
+     {
+         int ndev = 0;
+@@ -1318,14 +1367,17 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+         throw std::runtime_error("27b: this GGUF's geometry is not Qwen3.8-27B's");
+ #else
+     const std::string p = "qwen4exp.";
+-    if (g.i(p + "block_count") != NL || g.i(p + "embedding_length") != N || g.i(p + "expert_count") != NEXP ||
++    const int64_t bc = g.i(p + "block_count");
++    const int64_t n_mtp = g.has(p + "nextn_predict_layers") ? g.i(p + "nextn_predict_layers") : 0;
++    const int64_t trunk = bc - n_mtp;
++    if (trunk != NL || g.i(p + "embedding_length") != N || g.i(p + "expert_count") != NEXP ||
+         g.i(p + "ssm.group_count") != NKH || g.i(p + "ssm.time_step_rank") != NVH || g.i(p + "attention.head_count") != NQH ||
+         g.i(p + "attention.head_count_kv") != NKVH || g.i(p + "hyper_connection.count") != HC ||
+         g.i(p + "hyper_connection.low_rank") != LR || g.i(p + "expert_feed_forward_length") != FF ||
+         g.i(p + "attention.indexer.head_count") != QSA_HEADS || g.i(p + "attention.indexer.key_length") != QSA_KEY ||
+         g.i(p + "attention.indexer.top_k") != QSA_TOP_K || g.i(p + "expert_used_count") != TOPK ||
+         g.i(p + "rope.dimension_count") != NROT)
+-        throw std::runtime_error("fnx: this GGUF's geometry is not Flash-Next's");
++        throw std::runtime_error("fnx: this GGUF's geometry does not match compiled build (NL=" + std::to_string(NL) + ", N=" + std::to_string(N) + ")");
+     // the shared expert is split by the routed experts' ff ranges (CardW ff0, ff1)
+     for (int l = 0; l < NL; ++l) {
+         const std::string b = "blk." + std::to_string(l) + ".";
+@@ -1362,8 +1414,8 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+ #else
+     ple_table = &g.t("per_layer_token_embd.weight");
+     if (tok_embd->type != T_Q8_0) throw std::runtime_error("fnx: token_embd.weight is not Q8_0 (the host's embedding reads Q8_0)");
+-    if (ple_table->type != T_IQ4_NL && ple_table->type != T_Q8_0)
+-        throw std::runtime_error("fnx: per_layer_token_embd.weight is neither IQ4_NL nor Q8_0 (the host's PLE rows read those)");
++    if (ple_table->type != T_IQ4_NL && ple_table->type != T_Q8_0 && ple_table->type != T_Q4_0 && ple_table->type != T_Q5_0)
++        throw std::runtime_error("fnx: per_layer_token_embd.weight must be IQ4_NL, Q8_0, Q4_0 or Q5_0");
+     vocab = (int) tok_embd->ne[1];
+     // the host gathers rows of these two every window: a row read from the disk costs milliseconds, so keep them in RAM
+     {
+@@ -1653,7 +1705,7 @@ void card_fields(CardW& c, F f) {
+         f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv), f(c.bytes), f(c.host_bytes);
+ }
+ #if !FNX_27B   // the 27B has no holder (plain loads only)
+-static_assert(sizeof(CardW) == 896, "CardW changed: put what load_card stores in card_fields, then update this size");
++static_assert(sizeof(CardW) == (FNX_Q4_LITE ? 864 : 896), "CardW changed: put what load_card stores in card_fields, then update this size");
+ #endif
+ // every address load_card stores, in a card and in a layer: a worker moves them to where it mapped the holder's memory
+ template <typename F>
+diff --git a/engine/src/split/src/model.hpp b/engine/src/split/src/model.hpp
+index b41038c..6965a44 100644
+--- a/engine/src/split/src/model.hpp
++++ b/engine/src/split/src/model.hpp
+@@ -24,6 +24,9 @@ constexpr int NCARD = FNX_NCARD;
+ #ifndef FNX_27B
+ #error "FNX_27B is unset: build through the Makefile (make FNX_MODEL=fnx or 27b)"
+ #endif
++#ifndef FNX_Q4_LITE
++#define FNX_Q4_LITE 0
++#endif
+ #if FNX_27B
+ constexpr int N = 5120, HC = 4, D = N * HC, LR = 320;
+ constexpr int NL = 64, NEXP = 512, TOPK = 10, FF = 640, FF_SH = 640;
+@@ -34,6 +37,11 @@ constexpr int FFD = 17408;                             // the dense FFN's width
+ constexpr int ffd_lo(int n, int c) { return 32 * (c * (FFD / 32 / n) + (c < FFD / 32 % n ? c : FFD / 32 % n)); }
+ constexpr int FFD_CARD_MAX = (FFD + 32 * NCARD - 1) / (32 * NCARD) * 32;
+ constexpr int S27_PP = 256;                            // K/V positions a page (s27_attn.cuh)
++#elif FNX_Q4_LITE
++constexpr int N = 2048, HC = 4, D = N * HC, LR = 256;
++constexpr int NL = 40, NEXP = 256, TOPK = 8, FF = 512, FF_SH = 512;
++constexpr int NKH = 16, NVH = 32, HS = 128;            // recurrent: key heads, value heads, head size
++constexpr int NQH = 16, NKVH = 2, HD = 256, NROT = 64; // attention
+ #else
+ constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
+ constexpr int NL = 48, NEXP = 512, TOPK = 10, FF = 640, FF_SH = 640;
+@@ -50,7 +58,11 @@ constexpr int EXPERT_WINDOW_SLOTS = 2 * MAXT * TOPK;
+ constexpr int QSA_KEY = 128;
+ constexpr int QSA_HEADS = 4;                             // indexer query heads: the qk projection is QSA_HEADS + 1 of these
+ constexpr int QSA_TOP_K = 2048;                          // indexer positions kept (metadata top_k): qsa.cuh's QSA_TOP is this over the pool
++#if FNX_Q4_LITE
++constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = 128;
++#else
+ constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = 160;
++#endif
+ 
+ }  // namespace fnx
+ 
+@@ -259,7 +271,8 @@ struct Model {
+     // engine's arena and lent to the K/V pool coldest first as it grows (score: the profile's, per byte; higher is hotter)
+     bool arena = false;
+     std::vector<double> score;           // [NL * NEXP]
+-    explicit Model(const std::string& gguf_first_shard, Load how = Load::PLAIN, Store* store = nullptr, const std::string* image = nullptr);
++    explicit Model(const std::string& gguf_first_shard, Load how = Load::PLAIN, Store* store = nullptr, const std::string* image = nullptr,
++                   const std::string& ple_gguf = "");
+     // the residency and arena settings (FNX_EXPERT_RAM_GIB, FNX_ARENA, FNX_EXPERT_PROFILE) read again
+     void choose_residency();
+     // a worker's routed experts from their host copies: every one in VRAM, or an ExpertCache (with the arena: its
+diff --git a/engine/src/split/src/pf_pick.hpp b/engine/src/split/src/pf_pick.hpp
+index 001f28f..61125d2 100644
+--- a/engine/src/split/src/pf_pick.hpp
++++ b/engine/src/split/src/pf_pick.hpp
+@@ -19,7 +19,7 @@ struct PfPick {
+ };
+ 
+ // largest first
+-inline constexpr PfPick kPfPicks[] = {{8192, 4, 4148}, {8192, 2, 3028}, {4096, 4, 1673}, {4096, 2, 1112}};
++inline constexpr PfPick kPfPicks[] = {{8192, 4, 4148}, {8192, 2, 3028}, {4096, 4, 1673}, {4096, 2, 1112}, {2048, 2, 560}, {1024, 2, 300}};
+ 
+ // the largest pick whose buffers fit beside `margin` in `free_min` bytes; the smallest when none does
+ inline PfPick pf_pick(size_t free_min, size_t margin) {
+diff --git a/engine/src/split/src/prefill.cu b/engine/src/split/src/prefill.cu
+index b9ad76b..93917e9 100644
+--- a/engine/src/split/src/prefill.cu
++++ b/engine/src/split/src/prefill.cu
+@@ -1285,10 +1285,11 @@ void Engine::prefill_draft(int C, int set) {
+             k_bf16_f32<<<grid_for((size_t) 512 * N), 256, 0, s>>>(L.idx_wq, (size_t) 512 * N, p.widx);
+             k_bf16_f32<<<grid_for((size_t) 128 * N), 256, 0, s>>>(L.idx_wk, (size_t) 128 * N, p.widx + (size_t) 512 * N);
+             pf_sgemm(p, p.widx, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows());
+-        } else {
++            qsa_index(p.yidx, L.idx_qn, L.idx_kn, b.mtp_qsa_ring, b.mtp_qsa_pooled, b.pg, p.qidx, p.ctl, C, eps, rope_of(b.mrope), s);
++        } else if (L.idx_qk.s.q) {
+             pf_dense(p, L.idx_qk.s, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows(), s);
++            qsa_index(p.yidx, L.idx_qn, L.idx_kn, b.mtp_qsa_ring, b.mtp_qsa_pooled, b.pg, p.qidx, p.ctl, C, eps, rope_of(b.mrope), s);
+         }
+-        qsa_index(p.yidx, L.idx_qn, L.idx_kn, b.mtp_qsa_ring, b.mtp_qsa_pooled, b.pg, p.qidx, p.ctl, C, eps, rope_of(b.mrope), s);
+         pf_dense(p, L.wk.s, NKVH * HD, N, p.mixed, C, p.k, NKVH * HD, s);
+         pf_dense(p, L.wv.s, NKVH * HD, N, p.mixed, C, p.v, NKVH * HD, s);
+         attn_prep(nullptr, p.k, L.q_norm, L.k_norm, 0, NKVH, p.ctl, C, eps, rope_of(b.mrope), s);
+@@ -1634,8 +1635,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
+                 bool apply = pending;
+                 if (!sa && l == PLE_LAYER) {
+                     ckc(cudaMemcpyAsync(p.ple_emb, pf_ple_[set], (size_t) C * N * 4, cudaMemcpyHostToDevice, s), "ple");
+-                    hc_write(p.R, p.bo_f, p.inj_f, C, s);
+-                    apply = false;
++                    if (apply) {
++                        hc_write(p.R, p.bo_f, p.inj_f, C, s);
++                        apply = false;
++                    }
+                     pf_dense(p, w.ple_key.s, w.ple_key.n_out, w.ple_key.n_in, p.ple_emb, C, p.ple_key, w.ple_key.n_out, s);
+                     pf_dense(p, w.ple_value.s, w.ple_value.n_out, w.ple_value.n_in, p.ple_emb, C, p.ple_val, w.ple_value.n_out, s);
+                     // per group (the conv history runs row by row); ple_tmp holds a group's gated and normed rows
+diff --git a/engine/src/split/src/session.cpp b/engine/src/split/src/session.cpp
+index bef7416..6464691 100644
+--- a/engine/src/split/src/session.cpp
++++ b/engine/src/split/src/session.cpp
+@@ -414,7 +414,10 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+     // ROUND_MS, a verify row DRAFT_ROW_MS more and a draft call after d1 DRAFT_CALL_MS (Q4, lab, 2026-10-25, prose with
+     // K fixed at 1 / 2 / 3 / 4: 12.47 / 14.76 / 16.60 / 18.34 ms a round). FNX_DRAFT_ADAPT=0: always K
+     const bool adapt = env_int("FNX_DRAFT_ADAPT", 1) != 0;
+-    constexpr double ROUND_MS = 11.2, DRAFT_ROW_MS = 1.3, DRAFT_CALL_MS = 0.65, DECAY = 0.97;
++    const double ROUND_MS = env_num("FNX_DRAFT_ROUND_MS", 11.2);
++    const double DRAFT_ROW_MS = env_num("FNX_DRAFT_ROW_MS", 1.3);
++    const double DRAFT_CALL_MS = env_num("FNX_DRAFT_CALL_MS", 0.65);
++    constexpr double DECAY = 0.97;
+     std::vector<double> tried(MAXT, 1.0), stood(MAXT, 0.7);   // a prior of 70% at every position
+     auto chain_len = [&](double call_ms) {
+         int best = K_;
+diff --git a/engine/src/split/src/tensor_convert.hpp b/engine/src/split/src/tensor_convert.hpp
+index 6693c7a..ae615e7 100644
+--- a/engine/src/split/src/tensor_convert.hpp
++++ b/engine/src/split/src/tensor_convert.hpp
+@@ -101,6 +101,22 @@ inline void dequantize(uint32_t type, const uint8_t* src, size_t n, float* y) {
+             }
+         }
+         return;
++    case T_Q5_0:
++        for (size_t b = 0; b < n / 32; ++b) {
++            const uint8_t* p = src + b * 22;
++            uint16_t dh;
++            uint32_t qh;
++            std::memcpy(&dh, p, 2);
++            std::memcpy(&qh, p + 2, 4);
++            const float d = h2f(dh);
++            for (int j = 0; j < 16; ++j) {
++                const int xh0 = ((qh >> j) & 1u) << 4;
++                const int xh1 = ((qh >> (j + 16)) & 1u) << 4;
++                y[b * 32 + j] = d * (float) ((int) ((p[6 + j] & 0xF) | xh0) - 16);
++                y[b * 32 + j + 16] = d * (float) ((int) ((p[6 + j] >> 4) | xh1) - 16);
++            }
++        }
++        return;
+     case T_Q2_0:
+         for (size_t b = 0; b < n / 64; ++b) {
+             const uint8_t* p = src + b * 18;
+@@ -256,13 +272,57 @@ inline uint32_t wanted_type(const std::string& name) {
+     return 0xFFFFFFFFu;
+ }
+ 
+-// `t` converted to `target` (Q8_0 or F32) into `out`; the Tensor then points at `out`
++// IQ4_NL (32 values -> 18 bytes: f16 d, 16 nibble bytes indexing kvalues_iq4nl[16])
++inline void quantize_iq4_nl(const float* x, size_t n, uint8_t* dst) {
++    const int8_t* kv = kvalues_iq4nl();
++    for (size_t b = 0; b < n / 32; ++b) {
++        const float* xb = x + b * 32;
++        uint8_t* o = dst + b * 18;
++        float amax = 0.f, vmax = 0.f;
++        for (int j = 0; j < 32; ++j) {
++            const float ax = std::fabs(xb[j]);
++            if (ax > amax) { amax = ax; vmax = xb[j]; }
++        }
++        if (amax == 0.f) {
++            std::memset(o, 0, 18);
++            continue;
++        }
++        float d = vmax / -127.0f;
++        uint8_t L[32];
++        auto assign = [&](float scale) {
++            const float inv = scale != 0.f ? 1.0f / scale : 0.f;
++            float sum_xq = 0.f, sum_qq = 0.f;
++            for (int j = 0; j < 32; ++j) {
++                const float v = xb[j] * inv;
++                int best = 0;
++                float bd = std::fabs(v - (float) kv[0]);
++                for (int k = 1; k < 16; ++k) {
++                    const float dd = std::fabs(v - (float) kv[k]);
++                    if (dd < bd) { bd = dd; best = k; }
++                }
++                L[j] = (uint8_t) best;
++                const float qf = (float) kv[best];
++                sum_xq += xb[j] * qf;
++                sum_qq += qf * qf;
++            }
++            return sum_qq > 0.f ? sum_xq / sum_qq : scale;
++        };
++        d = assign(d);
++        d = assign(d);
++        const uint16_t dh = f2h(d);
++        std::memcpy(o, &dh, 2);
++        for (int j = 0; j < 16; ++j) o[2 + j] = (uint8_t) (L[j] | (L[j + 16] << 4));
++    }
++}
++
++// `t` converted to `target` (Q8_0, IQ4_NL or F32) into `out`; the Tensor then points at `out`
+ inline void convert(Tensor& t, uint32_t target, std::vector<uint8_t>& out) {
+     size_t n = 1;
+     for (int d = 0; d < 4; ++d) n *= (size_t) t.ne[d];
+     const TypeInfo from = type_info(t.type);
+     if (n % (size_t) from.block) throw std::runtime_error(t.name + ": not a whole number of blocks");
+-    if (target == T_Q8_0 && t.ne[0] % 32) throw std::runtime_error(t.name + ": rows are not a whole number of Q8_0 blocks");
++    if ((target == T_Q8_0 || target == T_IQ4_NL) && t.ne[0] % 32)
++        throw std::runtime_error(t.name + ": rows are not a whole number of 32-value blocks");
+     std::vector<float> f(n);
+     dequantize(t.type, t.data, n, f.data());
+     if (target == T_F32) {
+@@ -271,6 +331,9 @@ inline void convert(Tensor& t, uint32_t target, std::vector<uint8_t>& out) {
+     } else if (target == T_Q8_0) {
+         out.resize(n / 32 * 34);
+         quantize_q8_0(f.data(), n, out.data());
++    } else if (target == T_IQ4_NL) {
++        out.resize(n / 32 * 18);
++        quantize_iq4_nl(f.data(), n, out.data());
+     } else {
+         throw std::runtime_error("tensor_convert: target type " + std::to_string(target));
+     }
+diff --git a/engine/src/split/tools/sfnx.cpp b/engine/src/split/tools/sfnx.cpp
+index 11bf62e..4242453 100644
+--- a/engine/src/split/tools/sfnx.cpp
++++ b/engine/src/split/tools/sfnx.cpp
+@@ -63,24 +63,39 @@ void say(const std::string& line) {
+ }
+ 
+ struct Args {
+-    std::string gguf, mtp_dir, draft_vocab;
++    std::string gguf, ple_gguf, mtp_dir, draft_vocab;
+     std::string draft = "mtp", draft_model;   // --draft mtp|dflash2 (FNX_DRAFT), --draft-model PACK: DFlash2's runtime pack (tools/dflash2_pack.py)
+     int max_ctx = 262144, K = 6, lookup = 15, batch = 1;
+     long cache_mib = 0;   // checkpoints and parked conversations in host memory (0: none)
+     bool vision = false;  // GENI / BGENI: prompts with images (embeddings from sfnx-vision)
++    bool help = false;
+ };
+ 
++void print_help() {
++    std::printf(
++        "strata-split (sFNX zero-P2P HOSTRING tensor-parallel engine)\n"
++        "  build: NCARD=%d ARCH=sm_%d Q4_LITE=%d NL=%d N=%d NEXP=%d TOPK=%d FF=%d\n"
++        "Usage:\n"
++        "  strata-split --serve --native MODEL.gguf --mtp RT_DIR [--ple-gguf PLE.gguf]\n"
++        "               [--draft-vocab VOCAB.bin] [--max-context N] [--spec K] [--lookup K]\n"
++        "               [--conversation-cache-mib M] [--batch SLOTS]\n"
++        "               [--rope-scale S] [--vision]\n",
++        fnx::NCARD, FNX_ARCH, FNX_Q4_LITE, fnx::NL, fnx::N, fnx::NEXP, fnx::TOPK, fnx::FF);
++}
++
+ Args parse_args(int argc, char** argv) {
+     Args a;
+     bool serve = false;
+     for (int i = 1; i < argc; ++i) {
+         const std::string k = argv[i];
++        if (k == "--help" || k == "-h") { a.help = true; return a; }
+         auto val = [&]() -> std::string {
+             if (i + 1 >= argc) throw std::runtime_error(k + " needs a value");
+             return argv[++i];
+         };
+         if (k == "--serve") serve = true;
+         else if (k == "--native") a.gguf = val();
++        else if (k == "--ple-gguf") a.ple_gguf = val();
+         else if (k == "--mtp") a.mtp_dir = val();
+         else if (k == "--draft-vocab") a.draft_vocab = val();
+         else if (k == "--draft") a.draft = val();
+@@ -90,7 +105,7 @@ Args parse_args(int argc, char** argv) {
+         else if (k == "--lookup") a.lookup = std::stoi(val());
+         else if (k == "--conversation-cache-mib") a.cache_mib = std::stol(val());
+         else if (k == "--batch") a.batch = std::stoi(val());
+-        else if (k == "--layer-split") val();   // Strata's layer split; sFNX splits every layer across the cards
++        else if (k == "--layer-split" || k == "--native-dense-gguf" || k == "--peer-device" || k == "--mtp-hnorm") val();   // Strata CLI compat
+         else if (k == "--rope-scale") {   // YaRN for a longer context: the engine reads it as FNX_ROPE_SCALE
+             const std::string s = val();
+             if (const char* e = std::getenv("FNX_ROPE_SCALE"); e && s != e)
+@@ -1056,6 +1071,7 @@ float half_bits_to_float(uint16_t h) {
+     return f;
+ }
+ 
++#if FNX_DF2
+ // DFlash2 (src/df2_bridge.hpp): the pack, the draft vocabulary's rows of output.weight and the embedding of a token (the model's Q8_0 rows, dequantized as
+ // Engine::embed_token does) handed to the bridge, which puts them on the first card
+ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
+@@ -1090,6 +1106,7 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
+     if (!br.load(a.draft_model, m.cards[0].dev, a.batch, vocab, rows.data(), rb, 8, embed, err)) throw std::runtime_error(err);
+     std::fprintf(stderr, "sfnx: DFlash2 on card 0: %zu draft tokens, %d drafter(s), %.0f MiB of VRAM\n", vocab.size(), br.lanes(), (double) br.vram_bytes() / 1048576.0);
+ }
++#endif
+ 
+ // the engine state after a failure part way is unknown: say why and _exit at once (the front end starts it again). No
+ // destructors: freeing the conversation cache's pinned memory takes minutes, and the stdin reader thread keeps the
+@@ -1108,6 +1125,7 @@ int main(int argc, char** argv) {
+     Args a;
+     try {
+         a = parse_args(argc, argv);
++        if (a.help) { print_help(); return 0; }
+         check_route_env();
+         check_test_prompt();
+     } catch (const std::exception& e) {
+@@ -1118,19 +1136,27 @@ int main(int argc, char** argv) {
+     // made in place and failed like the rest, so a card or link refused at load ends with its reason too
+     std::optional<fnx::Model> m;
+     std::optional<fnx::Mtp> mtp;
++#if FNX_DF2
+     std::optional<fnx::df2::Bridge> df2;
++#endif
+     std::optional<fnx::Engine> e;
+     try {
+-        m.emplace(a.gguf.c_str());
++        m.emplace(a.gguf.c_str(), fnx::Load::PLAIN, nullptr, nullptr, a.ple_gguf);
+         if (a.draft == "dflash2") {
++#if FNX_DF2
+             df2.emplace();
+             load_dflash2(*df2, *m, a);   // before the Engine: it sizes its K/V pool from what is left on the cards
++#else
++            throw std::runtime_error("this strata-split build has DFlash2 disabled; use --draft mtp");
++#endif
+         } else {
+             mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
+         }
+         e.emplace(*m, a.max_ctx, a.batch);
+         if (mtp) e->mtp_attach(*mtp);
++#if FNX_DF2
+         else e->df2_attach(*df2);
++#endif
+     } catch (const std::exception& ex) {
+         fail(ex);
+     }

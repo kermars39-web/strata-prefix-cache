@@ -1,0 +1,41 @@
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -2290,6 +2290,16 @@
+                                                     self.slot_used[b]))
+             return 0
+ 
++    def _bounded_yield(self, plen: int, given: int) -> bool:
++        # Preserve upstream behaviour for the first two interruptions. Only lengthy
++        # text reads get up to eight more, and only for an interactive prompt.
++        if given < self.YIELDS_MAX:
++            return self._shorter_waiting(plen)
++        if given >= self.YIELDS_MAX + 8 or plen < 65536:
++            return False
++        with self.slot_cv:
++            return any(entry[0] <= 1024 for entry in self.wait_lens)
++
+     def _shorter_waiting(self, plen: int) -> bool:
+         """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to."""
+         with self.slot_cv:
+@@ -2432,8 +2442,8 @@
+ 
+                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
+                         nonlocal reserved
+-                        if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
+-                                self._shorter_waiting(len(prompt))):
++                        if (reserved is None and not out and not embeddings and
++                                self._bounded_yield(len(prompt), yields)):
+                             with self.slot_cv:          # the slot the part read will wait in
+                                 reserved = self.pick_slot(prompt)
+                                 if reserved is not None:
+@@ -2581,8 +2591,8 @@
+ 
+                     def ask():        # as give_way above, for the slot this admission reads into
+                         nonlocal asked
+-                        if (not asked and not embeddings and yields < self.YIELDS_MAX and
+-                                self._shorter_waiting(len(prompt))):
++                        if (not asked and not embeddings and
++                                self._bounded_yield(len(prompt), yields)):
+                             self._send_for(born, f"BYIELD {slot}")
+                             asked = True
+ 

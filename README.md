@@ -1,10 +1,16 @@
-# Short-prefix caching for Strata
+# Strata patches for mixed Qwen4 workloads
 
-Maintained by **kermars**.
+Maintained by **kermars** · [中文说明](README.zh-CN.md) · [Build and test](GUIDE.md) · [Measurements](BENCHMARKS.md)
 
-An experimental patch for the **split engine in [Strata v0.2.33](https://github.com/Niko1221/Strata/releases/tag/v0.2.33)**. It helps short requests reuse a stable system prefix after the active slot has moved on to other work. No weights, hosted endpoint or client plug-in are included.
+Three optional source patches for [Strata v0.2.33](https://github.com/Niko1221/Strata/releases/tag/v0.2.33). No model weights, hosted endpoint or client plug-in are included.
 
-[中文说明](README.zh-CN.md) · [Measurements and limits](BENCHMARKS.md)
+| Goal | Patch | Trade-off |
+|---|---|---|
+| Let short questions through during long document reads | [Bounded yielding](bounded-yield.patch) | A document may take longer to reach its first token |
+| Run the Qwen4-35B-A3B split target on four Tesla T4 GPUs | [T4 split engine](t4-split.patch) | Requires a fresh CUDA build and matching assets |
+| Reuse a system prefix after the active slot changes | [Short-prefix caching](prefix-cache.patch) | More host copies and memory pressure |
+
+**Start with the [guide](GUIDE.md)** for the combined build, the six queue tests, and attribution to Strata and old-llm. The rest of this page covers the standalone cache patch from v0.1.0.
 
 ## The 13-token problem
 

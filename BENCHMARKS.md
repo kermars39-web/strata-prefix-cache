@@ -38,7 +38,18 @@ Record input tokens, cached input tokens, and prompt processing time separately.
 
 The CPU harness compiles the patched cache methods against simulated storage. It checks role boundaries, byte-budget pressure, aging and recovery of snapshots. The simulation uses a simplified byte cost. It cannot establish real GPU speed or memory safety under production load.
 
-The public patch omits the test system's Qwen4 split geometry, Turing kernel changes, draft tuning, scheduling and API gateway. Upstream v0.2.33 names its four-card split build target `strata-split-4`. The tested Qwen4 service used a different target. Do not assume the stock target supports those weights. This repository does not distribute a model or a ready-to-run Qwen4 binary.
+The v0.1.0 cache patch alone omits the hardware and scheduling changes. For v0.2.0 see the [four-card build guide](GUIDE.md). Upstream v0.2.33 names its four-card split build target `strata-split-4`. The tested Qwen4 service used a different target. Do not assume the stock target supports those weights. This repository does not distribute a model or a ready-to-run Qwen4 binary.
+
+## Mixed workloads on a separate customized service
+
+These historical observations compare two service builds with multiple changes. They cannot isolate the effect of the scheduler or the SM75 kernel. The public patch set has not been benchmarked on live GPUs.
+
+| Test | Short time to first token, before → after | Document time to first token, before → after |
+|---|---:|---:|
+| HTTP, one short question during 99,979 input tokens | 48.00 → 1.62 s | 54.62 → 52.45 s |
+| Direct server, five short questions during 127,717 input tokens | 48.95 → 1.23 s (median) | 66.71 → 70.55 s |
+
+In the second test the long request waited 3.84 seconds longer. For a local comparison, repeat the same synthetic document with fixed arrival offsets and fresh cache state. Record both latencies, total completion time and failure counts. Vary one patch or flag at a time.
 
 ## References
 
@@ -46,7 +57,7 @@ The public patch omits the test system's Qwen4 split geometry, Turing kernel cha
 - [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)
 - [Heretic GGUF model card](https://huggingface.co/synthetic0x/Qwen4-35B-A3B-Heretic-GGUF)
 
-### Optional clean-source compile check
+### Optional compile check for the cache patch alone
 
 On Linux with a CUDA development toolkit, CMake, a supported C++ compiler and Ninja, run the following after applying the patch. This only checks compilation of the upstream four-card target. It does not install or start a service.
 
