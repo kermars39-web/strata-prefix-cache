@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Compile the cache methods in a disposable CPU fixture. Leave upstream untouched."""
+import argparse
+import hashlib
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+SPLIT = Path("engine/src/split/src")
+EXPECTED = {
+    "session.cpp": "0340978568ffc7ebf29fba656d588f2859540291b32b2b7794aca4eb4a576b87",
+    "session.hpp": "49428b69cec7244a35118097ad0e00540db685fadb7d1a4453cc87cfa552d07a",
+}
+
+
+def prepare(checkout, work):
+    target = work / SPLIT
+    target.mkdir(parents=True)
+    for name, digest in EXPECTED.items():
+        source = checkout / SPLIT / name
+        if hashlib.sha256(source.read_bytes()).hexdigest() != digest:
+            raise SystemExit(f"Expected pristine Strata v0.2.33 sources, check {name}")
+        shutil.copyfile(source, target / name)
+    patch = HERE.parent / "prefix-cache.patch"
+    subprocess.run(["git", "apply", str(patch)], cwd=work, check=True)
+    return target
+
+
+def extract(text, start, stop):
+    first = text.index(start)
+    return text[first:text.index(stop, first)]
+
+
+def test(checkout, work):
+    target = prepare(checkout, work)
+    header = (target / "session.hpp").read_text()
+    source = (target / "session.cpp").read_text()
+    mock = (HERE / "fixture.cpp").read_text()
+    fragments = {
+        "// CONV": extract(header, "struct CachedConv {", "class Session {"),
+        "// CONSTANTS": extract(source, "constexpr size_t PARK_MIN", "}  // namespace"),
+        "// READ": extract(source, "void Session::read(", "CacheStats Session::cache_stats"),
+    }
+    for marker, code in fragments.items():
+        if mock.count(marker) != 1:
+            raise ValueError(f"Missing or ambiguous fixture marker {marker}")
+        mock = mock.replace(marker, code)
+    (work / "mock.cpp").write_text(mock)
+    shutil.copyfile(target / "policy.hpp", work / "policy.hpp")
+    build = ["c++", "-std=c++17", "-UNDEBUG", "mock.cpp", "-o", "mock"]
+    subprocess.run(build, cwd=work, check=True)
+    data = (HERE / "fixture.ids").read_bytes()
+    subprocess.run(["./mock"], cwd=work, input=data, check=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("checkout", type=Path)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        test(args.checkout.resolve(), Path(tmp))

@@ -1,0 +1,123 @@
+--- a/engine/src/split/src/session.cpp
++++ b/engine/src/split/src/session.cpp
+@@ -1,4 +1,5 @@
+ #include "session.hpp"
++#include "policy.hpp"
+ #include "env.hpp"
+ 
+ #include <algorithm>
+@@ -15,8 +16,8 @@
+ namespace {
+ constexpr int LOOKUP_N = 3;   // n-gram length of the lookup drafts
+ constexpr int LOOKUP_MIN = 3;   // the fewest lookup drafts a round offers (Session::lookup)
+-constexpr size_t PARK_MIN = 1024;   // a conversation shorter than this is read again rather than parked
+-constexpr size_t ROOT_MIN = 1024;   // a first message (system prompt and tools) this long is parked on its own
++constexpr size_t PARK_MIN = prefix_policy::minimum;   // a conversation shorter than this is read again rather than parked
++constexpr size_t ROOT_MIN = prefix_policy::minimum;   // a first message (system prompt and tools) this long is parked on its own
+ // ... when it is a system or developer message (the role token after <|im_start|>): what other conversations share. A
+ // first user message stays with its conversation (copying it on its own cost 2 s of a 114k read)
+ constexpr int ROLE_SYSTEM = 8678, ROLE_DEVELOPER = 33259;
+@@ -205,6 +206,11 @@
+             throw;
+         }
+         if (ck_parked >= 0) e_.load_state(*c.ckpts[(size_t) ck_parked]);
++        // Preserve only standalone system/developer snapshots when promoted.
++        // The live lane never inherits the priority of its prefix.
++        if (c.root) cache_->parked.push_back(c);
++        c.root = false;
++        c.root_hits = 0;
+         c.kv.reset();
+         live_ = std::move(c);
+         std::fprintf(stderr, "conversation cache: restored %zu tokens in %.0f ms, parked=%zu bytes=%zu\n", from_parked, ms_since(t_load),
+@@ -225,6 +231,15 @@
+     live_.used = ++cache_->clock;
+     st.prompt_tokens = n;
+     st.reused = (int) at;
++    if (caching && at >= ROOT_MIN) {
++        for (Conv& p : cache_->parked) {
++            if (p.root && p.len <= at && std::equal(p.kv->tokens.begin(),p.kv->tokens.end(),prompt.begin())) {
++                prefix_policy::hit(p, cache_->clock);
++                if (p.root_hits == 2) std::fprintf(stderr,"prefix policy: hot root %zu tokens\n",p.len);
++                break;
++            }
++        }
++    }
+     // the rest, with a checkpoint at the prompt's last message boundary and at keep=N; a prompt read from the start
+     // also leaves its first message (the system prompt, with the tools) parked as a conversation of its own
+     std::vector<size_t> cps;
+@@ -240,6 +255,11 @@
+     if (caching && at == 0 && body > 1 && prompt[0] == turn_ && (prompt[1] == ROLE_SYSTEM || prompt[1] == ROLE_DEVELOPER))
+         for (size_t i = 1; i < body; ++i)
+             if (prompt[i] == turn_) {
++                // Qwen prepends a short system turn with effort and optional tools.
++                // Walk consecutive system/developer turns only until the first
++                // eligible boundary. Never cross a user, assistant or tool turn.
++                if (i < ROOT_MIN && i+1 < body &&
++                    (prompt[i+1] == ROLE_SYSTEM || prompt[i+1] == ROLE_DEVELOPER)) continue;
+                 if (i >= ROOT_MIN) {
+                     root = i;
+                     cps.push_back(i);
+@@ -277,6 +297,7 @@
+                 for (const State& s : live_.ckpts)   // the checkpoints inside it (every ROOT_STEP)
+                     if (s->tokens.size() < root) c.ckpts.push_back(s);
+                 c.len = root;
++                c.root = root <= prefix_policy::maximum;
+                 c.used = ++cache_->clock;
+                 cache_->parked.push_back(std::move(c));
+                 std::fprintf(stderr, "conversation cache: the first message (%zu tokens) parked on its own with %zu checkpoints inside, in %.0f ms\n",
+@@ -351,9 +372,7 @@
+ // least recently used parked conversations out until the held states and `need` more fit the budget
+ void Session::evict(size_t need) {
+     while (bytes_held() + need > cache_->budget && !cache_->parked.empty()) {
+-        size_t old = 0;
+-        for (size_t i = 1; i < cache_->parked.size(); ++i)
+-            if (cache_->parked[i].used < cache_->parked[old].used) old = i;
++        const size_t old = prefix_policy::victim(cache_->parked,cache_->clock,cache_->budget);
+         std::fprintf(stderr, "conversation cache: evicted %zu tokens\n", cache_->parked[old].len);
+         cache_->parked.erase(cache_->parked.begin() + old);
+         ++cache_->evictions;
+--- a/engine/src/split/src/session.hpp
++++ b/engine/src/split/src/session.hpp
+@@ -81,6 +81,8 @@
+     std::vector<std::shared_ptr<Engine::SeqState>> ckpts;
+     size_t len = 0;   // its tokens
+     long used = 0;    // last use, for eviction
++    bool root = false;
++    unsigned root_hits = 0;
+ };
+ // the parked conversations of one engine, shared by its sessions: a conversation parked from one lane can come back on
+ // another
+--- /dev/null
++++ b/engine/src/split/src/policy.hpp
+@@ -0,0 +1,31 @@
++#pragma once
++#include <algorithm>
++#include <vector>
++#include <cstddef>
++namespace prefix_policy {
++constexpr std::size_t minimum = 512, maximum = 16384;
++constexpr long window = 128;
++template<class C> void hit(C& c, long now) {
++    if (now - c.used > window) c.root_hits = 0;
++    if (c.root_hits < 2) ++c.root_hits;
++    c.used = now;
++}
++template<class V> std::size_t victim(const V& entries, long now, std::size_t budget) {
++    // Protect only frequently reused, recent standalone roots. Never reserve
++    // space in advance. Shared checkpoints counted conservatively.
++    std::vector<std::size_t> order;
++    for (std::size_t i=0; i<entries.size(); ++i) order.push_back(i);
++    std::stable_sort(order.begin(),order.end(),[&](auto i, auto j){return entries[i].used > entries[j].used;});
++    std::size_t left=budget/8, oldest=order.back();
++    for(auto i: order) {
++        const auto& c=entries[i];
++        if (c.root && c.root_hits>=2 && now-c.used<=window && c.len>=minimum && c.len<=maximum) {
++            std::size_t cost=c.kv->total();
++            for(const auto& ck:c.ckpts) cost+=ck->total();
++            if (cost<=left) {left-=cost;continue;}
++        }
++        oldest=i;
++    }
++    return oldest;
++}
++}
