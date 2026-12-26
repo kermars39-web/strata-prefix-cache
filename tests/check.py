@@ -28,6 +28,20 @@ def prepare(checkout, work):
     return target
 
 
+def check_promotions(work):
+    line = b"prefix policy: hot root 512 tokens\n"
+    for gaps, expected in (([1], 0), ([1, 128], 1), ([1, 129], 0),
+                           ([1, 1, 128], 1), ([1, 1, 129], 1), ([1, 1, 129, 128], 2),
+                           ([1] * 1000, 1)):
+        run = subprocess.run(["./mock", *map(str, gaps)], cwd=work, stderr=subprocess.PIPE)
+        if run.returncode:
+            raise RuntimeError(run.stderr.decode(errors="replace"))
+        events = [event for event in run.stderr.splitlines(keepends=True)
+                  if event.startswith(b"prefix policy:")]
+        if events != [line] * expected:
+            raise AssertionError(f"{len(gaps)} reuses, expected {expected} promotions, got {len(events)}")
+
+
 def extract(text, start, stop):
     first = text.index(start)
     return text[first:text.index(stop, first)]
@@ -51,6 +65,7 @@ def test(checkout, work, benchmark=False):
     shutil.copyfile(target / "policy.hpp", work / "policy.hpp")
     build = ["c++", "-std=c++17", "-UNDEBUG", "mock.cpp", "-o", "mock"]
     subprocess.run(build, cwd=work, check=True)
+    check_promotions(work)
     data = (HERE / "fixture.ids").read_bytes()
     subprocess.run(["./mock"], cwd=work, input=data, check=True)
 
