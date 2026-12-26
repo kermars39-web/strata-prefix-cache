@@ -33,7 +33,7 @@ def extract(text, start, stop):
     return text[first:text.index(stop, first)]
 
 
-def test(checkout, work):
+def test(checkout, work, benchmark=False):
     target = prepare(checkout, work)
     header = (target / "session.hpp").read_text()
     source = (target / "session.cpp").read_text()
@@ -54,10 +54,15 @@ def test(checkout, work):
     data = (HERE / "fixture.ids").read_bytes()
     subprocess.run(["./mock"], cwd=work, input=data, check=True)
 
+    subprocess.run(["c++", "-std=c++17", "-O2", "-UNDEBUG", "-I.", str(HERE / "eviction.cpp"),
+                    "-o", "eviction"], cwd=work, check=True)
+    subprocess.run(["./eviction"] + (["--benchmark"] if benchmark else []), cwd=work, check=True)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkout", type=Path)
+    parser.add_argument("--benchmark", action="store_true", help="Time synthetic CPU eviction choices")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
-        test(args.checkout.resolve(), Path(tmp))
+        test(args.checkout.resolve(), Path(tmp), args.benchmark)

@@ -28,7 +28,7 @@ git -C upstream rev-parse HEAD
 python3 tests/check.py upstream
 ```
 
-Expected commit: `4f07a6b1821ddb9f367ed113d68341d7761b1ceb`. The runner verifies two original source digests, applies the patch in a temporary directory and compiles the actual cache methods against a simulated KV store. The included synthetic token IDs exercise system, developer and user inputs. Both PASS lines must appear. The test does not run a model.
+Expected commit: `4f07a6b1821ddb9f367ed113d68341d7761b1ceb`. The runner verifies two original source digests, applies the patch in a temporary directory and compiles the actual cache methods against a simulated KV store. The included synthetic token IDs exercise system, developer and user inputs. The third PASS line checks eviction order against the original implementation, including 20,000 randomized cases. No model is required. Add `--benchmark` to measure [CPU selection time](BENCHMARKS.md#cpu-eviction-selection).
 
 ## Apply and undo
 
@@ -47,7 +47,7 @@ To undo the source changes, run `git -C upstream apply --reverse ../prefix-cache
 - With host caching enabled, park conversations at 512 tokens and above. A short literal greeting alone will generally fall below that.
 - A standalone leading system/developer state of 512–16,384 tokens becomes eligible for priority after two exact prefix reuses no more than 128 cache-clock ticks apart. Full user conversations retain ordinary eviction priority. A matching prompt can also reuse an ordinary longer checkpoint.
 - Give recent eligible states priority up to one eighth of the host budget. Count checkpoints conservatively. Priority fades after 128 cache-clock ticks since the last hit. Ticks track cache activity, not wall-clock time.
-- Prefix selection and eviction are separate. No extra memory is reserved. A request can still miss. Creating more snapshots costs host memory and copy time. Victim selection sorts the parked set on each eviction. Benchmark under memory pressure before adoption.
+- Prefix selection and eviction are separate. The cache sets aside no space in advance for priority roots. A request can still miss. Creating more snapshots costs host memory and copy time. Victim selection scans the parked set once and sorts only roots eligible for protection. With no eligible roots, it allocates no index array. Benchmark under memory pressure before adoption.
 
 ## Deployment limits
 
