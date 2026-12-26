@@ -51,6 +51,26 @@ These historical observations compare two service builds with multiple changes. 
 
 In the second test the long request waited 3.84 seconds longer. For a local comparison, repeat the same synthetic document with fixed arrival offsets and fresh cache state. Record both latencies, total completion time and failure counts. Vary one patch or flag at a time.
 
+## CPU eviction selection
+
+Run `python3 tests/check.py upstream --benchmark` on the pinned checkout described in the [guide](GUIDE.md). The test compares the full stable sort from `e96e464` against the patched selector. Both select the same victim in the boundary tests and 20,000 seeded randomized cases.
+
+The synthetic benchmark reuses fixed entry sets, varies the protection budget and alternates the order of the two implementations. Each cell shows the median elapsed nanoseconds per selection across nine batches on macOS arm64 with Apple Clang 21, C++17 and `-O2`. The dense case deliberately uses tied timestamps.
+
+| Parked entries | Eligible roots | Full sort (ns) | Filtered sort (ns) |
+|---:|---:|---:|---:|
+| 16 | 0 | 227 | 18 |
+| 16 | 1 | 233 | 48 |
+| 16 | 16 | 239 | 146 |
+| 64 | 0 | 708 | 67 |
+| 64 | 4 | 718 | 101 |
+| 64 | 64 | 768 | 564 |
+| 1,024 | 0 | 28,775 | 1,016 |
+| 1,024 | 64 | 28,530 | 1,546 |
+| 1,024 | 1,024 | 29,080 | 11,424 |
+
+Each choice scans all entries and sorts only the eligible indices. With no eligible roots the algorithm uses constant extra space. When every entry qualifies it still sorts the entire set. These timings cover the selector alone. The test excludes cache size accounting, erasing entries, copying KV data and GPU inference. Real savings depend on how often eviction runs and how many entries compete for protection.
+
 ## References
 
 - [Strata v0.2.33](https://github.com/Niko1221/Strata/tree/4f07a6b1821ddb9f367ed113d68341d7761b1ceb)

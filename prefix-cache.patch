@@ -89,7 +89,7 @@
  // another
 --- /dev/null
 +++ b/engine/src/split/src/policy.hpp
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,48 @@
 +#pragma once
 +#include <algorithm>
 +#include <vector>
@@ -103,21 +103,38 @@
 +    c.used = now;
 +}
 +template<class V> std::size_t victim(const V& entries, long now, std::size_t budget) {
-+    // Protect only frequently reused, recent standalone roots. Never reserve
-+    // space in advance. Shared checkpoints counted conservatively.
-+    std::vector<std::size_t> order;
-+    for (std::size_t i=0; i<entries.size(); ++i) order.push_back(i);
-+    std::stable_sort(order.begin(),order.end(),[&](auto i, auto j){return entries[i].used > entries[j].used;});
-+    std::size_t left=budget/8, oldest=order.back();
-+    for(auto i: order) {
-+        const auto& c=entries[i];
-+        if (c.root && c.root_hits>=2 && now-c.used<=window && c.len>=minimum && c.len<=maximum) {
-+            std::size_t cost=c.kv->total();
-+            for(const auto& ck:c.ckpts) cost+=ck->total();
-+            if (cost<=left) {left-=cost;continue;}
++    // Reproduce a stable newest-first sort. On ties, evict the later index first.
++    const auto newer = [&](std::size_t i, std::size_t j) {
++        return entries[i].used == entries[j].used ? i < j : entries[i].used > entries[j].used;
++    };
++    const std::size_t none = entries.size();
++    std::size_t oldest = none;
++    const auto consider = [&](std::size_t i) {
++        if (oldest == none || newer(oldest, i)) oldest = i;
++    };
++    std::vector<std::size_t> roots;
++    for (std::size_t i = 0; i < entries.size(); ++i) {
++        const auto& c = entries[i];
++        if (c.root && c.root_hits >= 2 && now - c.used <= window && c.len >= minimum && c.len <= maximum) {
++            // Start with at most 16 indices, only once the first root qualifies.
++            if (roots.empty()) roots.reserve(std::min<std::size_t>(entries.size(), 16));
++            roots.push_back(i);
++        } else {
++            consider(i);
 +        }
-+        oldest=i;
 +    }
-+    return oldest;
++    if (roots.empty()) return oldest;
++    // Only eligible roots compete for the protection budget.
++    std::sort(roots.begin(), roots.end(), newer);
++    std::size_t left = budget / 8;
++    for (auto i : roots) {
++        const auto& c = entries[i];
++        std::size_t cost = c.kv->total();
++        for (const auto& ck : c.ckpts) cost += ck->total();
++        if (cost <= left) left -= cost;
++        else consider(i);
++    }
++    // If every entry fits, the oldest root still has to yield.
++    return oldest == none ? roots.back() : oldest;
 +}
 +}
