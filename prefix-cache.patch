@@ -29,15 +29,17 @@
          c.kv.reset();
          live_ = std::move(c);
          std::fprintf(stderr, "conversation cache: restored %zu tokens in %.0f ms, parked=%zu bytes=%zu\n", from_parked, ms_since(t_load),
-@@ -225,6 +231,15 @@
+@@ -225,6 +231,17 @@
      live_.used = ++cache_->clock;
      st.prompt_tokens = n;
      st.reused = (int) at;
 +    if (caching && at >= ROOT_MIN) {
 +        for (Conv& p : cache_->parked) {
 +            if (p.root && p.len <= at && std::equal(p.kv->tokens.begin(),p.kv->tokens.end(),prompt.begin())) {
++                const unsigned previous_hits = p.root_hits;
 +                prefix_policy::hit(p, cache_->clock);
-+                if (p.root_hits == 2) std::fprintf(stderr,"prefix policy: hot root %zu tokens\n",p.len);
++                if (previous_hits == 1 && p.root_hits == 2)
++                    std::fprintf(stderr,"prefix policy: hot root %zu tokens\n",p.len);
 +                break;
 +            }
 +        }
@@ -45,7 +47,7 @@
      // the rest, with a checkpoint at the prompt's last message boundary and at keep=N; a prompt read from the start
      // also leaves its first message (the system prompt, with the tools) parked as a conversation of its own
      std::vector<size_t> cps;
-@@ -240,6 +255,11 @@
+@@ -240,6 +257,11 @@
      if (caching && at == 0 && body > 1 && prompt[0] == turn_ && (prompt[1] == ROLE_SYSTEM || prompt[1] == ROLE_DEVELOPER))
          for (size_t i = 1; i < body; ++i)
              if (prompt[i] == turn_) {
@@ -57,7 +59,7 @@
                  if (i >= ROOT_MIN) {
                      root = i;
                      cps.push_back(i);
-@@ -277,6 +297,7 @@
+@@ -277,6 +299,7 @@
                  for (const State& s : live_.ckpts)   // the checkpoints inside it (every ROOT_STEP)
                      if (s->tokens.size() < root) c.ckpts.push_back(s);
                  c.len = root;
@@ -65,7 +67,7 @@
                  c.used = ++cache_->clock;
                  cache_->parked.push_back(std::move(c));
                  std::fprintf(stderr, "conversation cache: the first message (%zu tokens) parked on its own with %zu checkpoints inside, in %.0f ms\n",
-@@ -351,9 +372,7 @@
+@@ -351,9 +374,7 @@
  // least recently used parked conversations out until the held states and `need` more fit the budget
  void Session::evict(size_t need) {
      while (bytes_held() + need > cache_->budget && !cache_->parked.empty()) {

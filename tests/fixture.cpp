@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <iostream>
 #include <cassert>
+#include <string>
 using namespace std;
 // CONSTANTS
 struct Refused:runtime_error{using runtime_error::runtime_error;};
@@ -32,7 +33,28 @@ struct Session{
  size_t bytes_held()const; State unload();void reload(const Engine::SeqState&);
 };
 // READ
-int main(){
+// Each argument is the number of cache-clock ticks before the next reuse.
+int main(int argc, char** argv){
+ if(argc>1){
+  Session s;
+  auto& cache=*s.cache_;
+  cache.budget=20000;
+  vector<int> prompt(515,43);
+  prompt[0]=s.turn_;prompt[1]=ROLE_SYSTEM;prompt[512]=s.turn_;
+  GenStats stats{};
+  s.read(prompt,stats,{},{});
+  assert(cache.parked.size()==1&&cache.parked[0].root&&cache.parked[0].root_hits==0);
+  for(int i=1;i<argc;++i){
+   const long gap=std::stol(argv[i]);
+   cache.clock+=gap-1;  // read advances the clock once
+   s.read(prompt,stats,{},{});
+   assert(cache.parked.size()==1);
+   const auto& root=cache.parked[0];
+   assert(stats.reused==514&&root.used==cache.clock);
+   assert(root.root_hits==((i==1||gap>128)?1u:2u));
+  }
+  return 0;
+ }
  for(int group=0;group<3;group++){
   Session s;s.turn_=248045;s.cache_->budget=20000;
   for(int k=0;k<3;k++){
